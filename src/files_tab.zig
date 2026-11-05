@@ -1,0 +1,283 @@
+//! The files of a connection: this computer on the left, the server on the
+//! right, and the transfers between them underneath.
+const std = @import("std");
+const myzig = @import("myzig");
+const ui = myzig.ui;
+const files = @import("files");
+const types = files.types;
+const link_mod = @import("link.zig");
+const Link = link_mod.Link;
+const Browser = @import("browser.zig").Browser;
+const Pane = @import("file_pane.zig").Pane;
+const transfers = @import("transfers.zig");
+const Queue = transfers.Queue;
+const format = @import("format.zig");
+
+/// A transfer waiting for the user's word on replacing what's at its target.
+const Pending = struct {
+    direction: transfers.Direction,
+    local: []u8,
+    remote: []u8,
+    entry: types.Entry,
+};
+
+pub const FilesTab = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    is_ftp: bool,
+    local: Pane,
+    remote: Pane,
+    queue: Queue,
+    split: f32 = 50,
+    /// SFTP or SCP, for SSH hosts.
+    method: usize = 0,
+    pending: std.ArrayList(Pending) = .empty,
+    replace_count: usize = 0,
+    replace_alert: ui.OverlayState = .{},
+
+    pub fn create(gpa: std.mem.Allocator, io: std.Io, link: Link, start_dir: []const u8) !*FilesTab {
+        const t = try gpa.create(FilesTab);
+        errdefer gpa.destroy(t);
+        const lb = try Browser.create(gpa, io, null);
+        errdefer lb.destroy();
+        const rb = try Browser.create(gpa, io, link);
+        errdefer rb.destroy();
+        t.* = .{
+            .gpa = gpa,
+            .io = io,
+            .is_ftp = link == .ftp,
+            .local = .init(gpa, .local, lb),
+            .remote = .init(gpa, .remote, rb),
+            .queue = .init(gpa, io, link),
+        };
+        const home = myzig.path(gpa, .home, "myconnection") catch null;
+        defer if (home) |h| gpa.free(h);
+        t.local.goTo(home orelse "");
+        rb.goHome(start_dir);
+        return t;
+    }
+
+    pub fn destroy(t: *FilesTab) void {
+        t.queue.deinit();
+        t.local.deinit();
+        t.remote.deinit();
+        t.clearPending();
+        t.pending.deinit(t.gpa);
+        t.gpa.destroy(t);
+    }
+
+    fn clearPending(t: *FilesTab) void {
+        for (t.pending.items) |p| {
+            t.gpa.free(p.local);
+            t.gpa.free(p.remote);
+        }
+        t.pending.clearRetainingCapacity();
+    }
+
+    fn methodOf(t: *const FilesTab) transfers.Method {
+        if (t.is_ftp) return .ftp;
+        return if (t.method == 1) .scp else .sftp;
+    }
+
+    /// Each frame, shown or not.
+    pub fn poll(t: *FilesTab) void {
+        t.local.poll();
+        t.remote.poll();
+        // What arrived shows up where it landed.
+        if (t.queue.takeFinished(.up)) t.remote.refresh();
+        if (t.queue.takeFinished(.down)) t.local.refresh();
+    }
+
+    /// Asks before replacing anything, then queues what's chosen on `from`.
+    fn transferChosen(t: *FilesTab, a: std.mem.Allocator, direction: transfers.Direction) void {
+        const from = if (direction == .up) &t.local else &t.remote;
+        const to = if (direction == .up) &t.remote else &t.local;
+        if (!to.canReceive()) {
+            to.fail(if (direction == .down) "Open a folder here to download into." else "The server's folder hasn't loaded yet.");
+            return;
+        }
+        for (from.chosen(a)) |e| {
+            const source = from.childPath(a, e.name) catch continue;
+            // A name of the server's, about to become a local path.
+            if (direction == .down and !types.isSafeName(e.name)) {
+                to.fail(link_mod.describe(error.UnsafeName));
+                continue;
+            }
+            // A drive's name isn't a file name: "D:\" lands as "D".
+            const name = if (direction == .up) std.fs.path.basename(source) else e.name;
+            if (name.len == 0) continue;
+            const target = to.childPath(a, name) catch continue;
+            t.queueOne(direction, if (direction == .up) source else target, if (direction == .up) target else source, e, to.has(name));
+        }
+        t.askIfPending();
+    }
+
+    /// Files dropped on the window from the system's file manager.
+    pub fn uploadPaths(t: *FilesTab, a: std.mem.Allocator, paths: []const []const u8) void {
+        if (!t.remote.canReceive()) {
+            t.remote.fail("The server's folder hasn't loaded yet.");
+            return;
+        }
+        for (paths) |path| {
+            const name = std.fs.path.basename(path);
+            if (name.len == 0) continue;
+            const target = t.remote.childPath(a, name) catch continue;
+            t.queueOne(.up, path, target, .{ .name = "" }, t.remote.has(name));
+        }
+        t.askIfPending();
+    }
+
+    fn queueOne(t: *FilesTab, direction: transfers.Direction, local: []const u8, remote: []const u8, entry: types.Entry, exists: bool) void {
+        if (!exists) {
+            t.queue.add(direction, t.methodOf(), local, remote, entry) catch |err| t.remote.fail(link_mod.describe(err));
+            return;
+        }
+        const l = t.gpa.dupe(u8, local) catch return;
+        const r = t.gpa.dupe(u8, remote) catch {
+            t.gpa.free(l);
+            return;
+        };
+        t.pending.append(t.gpa, .{ .direction = direction, .local = l, .remote = r, .entry = entry }) catch {
+            t.gpa.free(l);
+            t.gpa.free(r);
+        };
+    }
+
+    fn askIfPending(t: *FilesTab) void {
+        t.replace_count = t.pending.items.len;
+        if (t.replace_count > 0) t.replace_alert.show();
+    }
+
+    fn startPending(t: *FilesTab) void {
+        for (t.pending.items) |p| t.queue.add(p.direction, t.methodOf(), p.local, p.remote, p.entry) catch |err| t.remote.fail(link_mod.describe(err));
+        t.clearPending();
+    }
+
+    pub fn view(t: *FilesTab, c: *ui.Context) void {
+        const th = c.theme;
+        const a = c.alloc();
+        ui.column(c, .{ .width = .fill, .height = .fill });
+        defer ui.end(c);
+
+        if (t.is_ftp) {
+            ui.row(c, .{ .width = .fill, .padding = .xy(10, 6), .gap = 6, .align_items = .center, .background = th.warning.alpha(0.14) });
+            ui.icon(c, "exclamationmark.triangle", .{ .size = 12, .color = th.warning });
+            ui.text(c, "FTP isn't encrypted: your password and files travel in the clear. Use SFTP where the server has it.", .{ .size = 12 });
+            ui.end(c);
+        } else {
+            ui.row(c, .{ .width = .fill, .padding = .xy(10, 6), .gap = 8, .align_items = .center });
+            ui.text(c, "Transfer with", .{ .size = 12, .color = th.muted });
+            _ = ui.segmented(c, &.{ "SFTP", "SCP" }, &t.method);
+            ui.end(c);
+        }
+
+        var up = false;
+        var down = false;
+        ui.column(c, .{ .width = .fill, .grow = 1, .clip = true });
+        var sp = ui.split(c, &t.split, .{ .percent = true, .min = 240 });
+        up = t.local.view(c, "This PC", "desktopcomputer") == .transfer;
+        sp.second();
+        down = t.remote.view(c, "Server", "internaldrive") == .transfer;
+        _ = sp.end();
+        ui.end(c);
+        if (up) t.transferChosen(a, .up);
+        if (down) t.transferChosen(a, .down);
+
+        t.transfersPanel(c);
+
+        const n = t.replace_count;
+        const q = if (n == 1) "Replace the item that's already there?" else c.print("Replace {d} items that are already there?", .{n});
+        switch (ui.alertDialog(c, &t.replace_alert, q, "What's there now is overwritten; folders are merged.", &.{ "Cancel", "Replace" })) {
+            .chosen => |b| if (b == 1) t.startPending() else t.clearPending(),
+            .dismissed => t.clearPending(),
+            .none => {},
+        }
+    }
+
+    fn transfersPanel(t: *FilesTab, c: *ui.Context) void {
+        const th = c.theme;
+        const items = t.queue.items.items;
+        if (items.len == 0) return;
+        _ = c.leaf(.{ .width = .fill, .height = .{ .px = 1 }, .background = th.border }, .none, null);
+        ui.column(c, .{ .width = .fill, .max_height = 170 });
+        defer ui.end(c);
+        ui.row(c, .{ .width = .fill, .padding = .xy(10, 5), .gap = 8, .align_items = .center });
+        ui.text(c, "Transfers", .{ .size = 12, .weight = .semibold });
+        ui.spacer(c);
+        var clear = false;
+        if (ui.button(c, "Clear Finished", .{ .size = 11, .variant = .ghost }).clicked) clear = true;
+        ui.end(c);
+        const now = std.Io.Timestamp.now(t.io, .awake).toMilliseconds();
+        ui.scroll(c, .{ .width = .fill, .max_height = 130, .padding = .{ .left = 10, .right = 10, .bottom = 6 }, .gap = 4 });
+        for (items) |it| {
+            ui.keyed(c, @intFromPtr(it));
+            t.itemRow(c, it, now);
+            skippedRows(c, it);
+        }
+        ui.end(c);
+        if (clear) t.queue.clearFinished();
+    }
+
+    /// What a transfer that ended left out, under its row.
+    fn skippedRows(c: *ui.Context, it: *transfers.Item) void {
+        switch (it.state.load(.acquire)) {
+            .queued, .running => return,
+            .done, .failed, .cancelled => {},
+        }
+        const th = c.theme;
+        for (it.skipped.items) |line| {
+            ui.row(c, .{ .width = .fill, .clip = true, .padding = .{ .left = 19 } });
+            ui.text(c, line, .{ .size = 11, .color = th.muted });
+            ui.end(c);
+        }
+        const more = it.skipped_count.load(.monotonic) -| @as(u32, @intCast(it.skipped.items.len));
+        if (more > 0) {
+            ui.row(c, .{ .width = .fill, .padding = .{ .left = 19 } });
+            ui.text(c, c.print("and {d} more", .{more}), .{ .size = 11, .color = th.muted });
+            ui.end(c);
+        }
+    }
+
+    fn itemRow(_: *FilesTab, c: *ui.Context, it: *transfers.Item, now: i64) void {
+        const th = c.theme;
+        const a = c.alloc();
+        const state = it.state.load(.acquire);
+        const done = it.done.load(.monotonic);
+        const total = it.total.load(.monotonic);
+        ui.row(c, .{ .width = .fill, .gap = 8, .align_items = .center, .height = .{ .px = 22 } });
+        defer ui.end(c);
+        ui.icon(c, if (it.direction == .up) "arrow.right" else "chevron.left", .{ .size = 11, .color = th.muted });
+        ui.badge(c, @tagName(it.method), th.accent);
+        ui.column(c, .{ .width = .{ .px = 220 }, .clip = true });
+        ui.text(c, it.name, .{ .size = 12 });
+        ui.end(c);
+        switch (state) {
+            .queued => ui.text(c, "Waiting", .{ .size = 11, .color = th.muted }),
+            .running => {
+                if (total > 0) ui.progress(c, @floatCast(@as(f64, @floatFromInt(done)) / @as(f64, @floatFromInt(total))), .{ .px = 160 });
+                const speed: u64 = @intFromFloat(it.speed(now));
+                if (total > 0) {
+                    ui.text(c, c.print("{s} of {s}, {s}/s", .{ format.size(a, done), format.size(a, total), format.size(a, speed) }), .{ .size = 11, .color = th.muted });
+                } else {
+                    ui.text(c, c.print("{s}, {s}/s", .{ format.size(a, done), format.size(a, speed) }), .{ .size = 11, .color = th.muted });
+                }
+            },
+            .done => {
+                const skipped = it.skipped_count.load(.monotonic);
+                if (skipped > 0) {
+                    ui.icon(c, "exclamationmark.triangle", .{ .size = 11, .color = th.warning });
+                    ui.text(c, c.print("{s}, {d} left out", .{ format.size(a, done), skipped }), .{ .size = 11, .color = th.warning });
+                } else {
+                    ui.icon(c, "checkmark", .{ .size = 11, .color = th.success });
+                    ui.text(c, c.print("{s}, {s}/s", .{ format.size(a, done), format.size(a, @intFromFloat(it.speed(now))) }), .{ .size = 11, .color = th.muted });
+                }
+            },
+            .cancelled => ui.text(c, "Cancelled", .{ .size = 11, .color = th.muted }),
+            .failed => ui.text(c, it.errorText(), .{ .size = 11, .color = th.danger }),
+        }
+        ui.spacer(c);
+        if (state == .queued or state == .running) {
+            if (ui.button(c, "", .{ .icon = "xmark", .size = 9, .variant = .ghost }).clicked) it.cancel.store(true, .release);
+        }
+    }
+};

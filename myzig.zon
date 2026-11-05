@@ -1,0 +1,5 @@
+// The app, for the myzig CLI: `myzig dev`, `myzig build`.
+.{
+    .name = "myconnection",
+    .identifier = "me.hunghg.myconnection",
+}

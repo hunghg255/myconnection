@@ -1,0 +1,232 @@
+//! The dialog that makes or edits a host, and the one that asks for a password
+//! when none is saved.
+const std = @import("std");
+const myzig = @import("myzig");
+const ui = myzig.ui;
+const store_mod = @import("store.zig");
+const Store = store_mod.Store;
+const Host = store_mod.Host;
+
+pub const Result = union(enum) {
+    none,
+    /// Saved. Connect to it when `connect`.
+    saved: struct { id: u64, connect: bool },
+};
+
+const protocol_labels = [_][]const u8{ "SSH", "FTP" };
+
+pub const HostForm = struct {
+    dialog: ui.OverlayState = .{},
+    editing: u64 = 0,
+    had_password: bool = false,
+    protocol: usize = 0,
+    name: ui.TextBuffer = .{},
+    group: ui.TextBuffer = .{},
+    host: ui.TextBuffer = .{},
+    port: ui.TextBuffer = .{},
+    user: ui.TextBuffer = .{},
+    password: ui.TextBuffer = .{},
+    save_password: bool = true,
+    start_dir: ui.TextBuffer = .{},
+    problem: []const u8 = "",
+
+    pub fn startNew(f: *HostForm) void {
+        f.editing = 0;
+        f.had_password = false;
+        f.protocol = 0;
+        f.name.set("");
+        f.group.set("");
+        f.host.set("");
+        f.port.set("22");
+        f.user.set("root");
+        f.password.set("");
+        f.save_password = true;
+        f.start_dir.set("");
+        f.problem = "";
+        f.dialog.show();
+    }
+
+    pub fn startEdit(f: *HostForm, gpa: std.mem.Allocator, h: Host) void {
+        f.editing = h.id;
+        var buf: [32]u8 = undefined;
+        const saved = myzig.secrets.get(gpa, store_mod.secret_service, h.secretAccount(&buf)) catch null;
+        f.had_password = saved != null;
+        if (saved) |s| {
+            std.crypto.secureZero(u8, s);
+            gpa.free(s);
+        }
+        f.protocol = @backingInt(h.protocol);
+        f.name.set(h.name);
+        f.group.set(h.group);
+        f.host.set(h.host);
+        var pb: [8]u8 = undefined;
+        f.port.set(std.fmt.bufPrint(&pb, "{d}", .{h.port}) catch "22");
+        f.user.set(h.user);
+        f.password.set("");
+        f.save_password = true;
+        f.start_dir.set(h.start_dir);
+        f.problem = "";
+        f.dialog.show();
+    }
+
+    fn field(c: *ui.Context, label: []const u8, buffer: *ui.TextBuffer, opts: ui.TextFieldOptions) ui.TextFieldResult {
+        ui.column(c, .{ .width = .fill, .gap = 3 });
+        defer ui.end(c);
+        ui.text(c, label, .{ .size = 11, .color = c.theme.muted });
+        var o = opts;
+        o.width = .fill;
+        o.size = 13;
+        o.label = label;
+        return ui.textField(c, buffer, o);
+    }
+
+    pub fn view(f: *HostForm, c: *ui.Context, gpa: std.mem.Allocator, store: *Store) Result {
+        const th = c.theme;
+        const d = ui.dialog(c, &f.dialog, .{ .width = .{ .px = 440 } }) orelse return .none;
+        defer d.end();
+        ui.text(c, if (f.editing != 0) "Edit Host" else "New Host", .{ .size = 16, .weight = .semibold });
+
+        const before = f.protocol;
+        if (ui.segmented(c, &protocol_labels, &f.protocol) and before != f.protocol) {
+            // The usual port follows, unless the user chose another.
+            const was = std.mem.trim(u8, f.port.text(), " ");
+            if (std.mem.eql(u8, was, "22") or std.mem.eql(u8, was, "21") or was.len == 0) f.port.set(if (f.protocol == 1) "21" else "22");
+        }
+        if (f.protocol == 1) {
+            ui.row(c, .{ .width = .fill, .gap = 6, .align_items = .center });
+            ui.icon(c, "exclamationmark.triangle", .{ .size = 12, .color = th.warning });
+            ui.text(c, "FTP sends your password and files unencrypted.", .{ .size = 11, .color = th.warning, .wrap = true });
+            ui.end(c);
+        }
+
+        ui.row(c, .{ .width = .fill, .gap = 8 });
+        ui.column(c, .{ .grow = 1, .width = .fill });
+        const a = field(c, "Host or IP", &f.host, .{ .placeholder = "203.0.113.10" });
+        ui.end(c);
+        ui.column(c, .{ .width = .{ .px = 84 } });
+        const b = field(c, "Port", &f.port, .{});
+        ui.end(c);
+        ui.end(c);
+        const e = field(c, "User", &f.user, .{ .placeholder = "root" });
+        const g = field(c, "Password", &f.password, .{ .password = true, .placeholder = if (f.had_password) "Saved (leave empty to keep it)" else "" });
+        _ = ui.checkbox(c, "Save the password in the system's credential store", &f.save_password);
+        const h = field(c, "Name (optional)", &f.name, .{ .placeholder = "My VPS" });
+        ui.row(c, .{ .width = .fill, .gap = 8 });
+        ui.column(c, .{ .grow = 1, .width = .fill });
+        const i = field(c, "Group (optional)", &f.group, .{ .placeholder = "Production" });
+        ui.end(c);
+        ui.column(c, .{ .grow = 1, .width = .fill });
+        const j = field(c, "Start folder (optional)", &f.start_dir, .{ .placeholder = "/var/www" });
+        ui.end(c);
+        ui.end(c);
+
+        if (f.problem.len > 0) ui.text(c, f.problem, .{ .size = 12, .color = th.danger, .wrap = true });
+
+        ui.row(c, .{ .width = .fill, .gap = 8, .justify = .end });
+        if (ui.button(c, "Cancel", .{ .size = 12 }).clicked) f.dialog.close();
+        const save = ui.button(c, "Save", .{ .size = 12 }).clicked;
+        const connect = ui.button(c, "Save and Connect", .{ .size = 12, .variant = .primary }).clicked;
+        ui.end(c);
+
+        const enter = a.submitted or b.submitted or e.submitted or g.submitted or h.submitted or i.submitted or j.submitted;
+        if (!save and !connect and !enter) return .none;
+        return f.commit(gpa, store, connect or enter);
+    }
+
+    fn commit(f: *HostForm, gpa: std.mem.Allocator, store: *Store, connect: bool) Result {
+        const host_name = std.mem.trim(u8, f.host.text(), " ");
+        const user = std.mem.trim(u8, f.user.text(), " ");
+        if (host_name.len == 0) {
+            f.problem = "Enter the server's address.";
+            return .none;
+        }
+        if (user.len == 0) {
+            f.problem = "Enter the user to log in as.";
+            return .none;
+        }
+        const port = std.fmt.parseInt(u16, std.mem.trim(u8, f.port.text(), " "), 10) catch {
+            f.problem = "The port is a number from 1 to 65535.";
+            return .none;
+        };
+        if (port == 0) {
+            f.problem = "The port is a number from 1 to 65535.";
+            return .none;
+        }
+        var h: Host = .{
+            .id = f.editing,
+            .name = std.mem.trim(u8, f.name.text(), " "),
+            .group = std.mem.trim(u8, f.group.text(), " "),
+            .host = host_name,
+            .port = port,
+            .user = user,
+            .protocol = if (f.protocol == 1) .ftp else .ssh,
+            .start_dir = std.mem.trim(u8, f.start_dir.text(), " "),
+        };
+        if (store.find(f.editing)) |old| h.last_used_ms = old.last_used_ms;
+        const id = store.put(h) catch {
+            f.problem = "Couldn't save the host.";
+            return .none;
+        };
+        h.id = id;
+        var buf: [32]u8 = undefined;
+        const account = h.secretAccount(&buf);
+        _ = gpa;
+        if (!f.save_password) {
+            _ = myzig.secrets.delete(store_mod.secret_service, account) catch {};
+        } else if (f.password.text().len > 0) {
+            myzig.secrets.set(store.gpa, store_mod.secret_service, account, f.password.text()) catch {
+                f.problem = "The host is saved, but the system's credential store refused the password.";
+                return .none;
+            };
+        }
+        f.password.set("");
+        std.crypto.secureZero(u8, &f.password.buf);
+        f.dialog.close();
+        return .{ .saved = .{ .id = id, .connect = connect } };
+    }
+};
+
+/// Asks for the password of a host that has none saved, or a saved one that
+/// the server refused.
+pub const PasswordPrompt = struct {
+    dialog: ui.OverlayState = .{},
+    password: ui.TextBuffer = .{},
+    remember: bool = true,
+    host_id: u64 = 0,
+    title: [160]u8 = undefined,
+    title_len: usize = 0,
+
+    pub fn start(p: *PasswordPrompt, h: Host) void {
+        p.host_id = h.id;
+        p.password.set("");
+        const t = std.fmt.bufPrint(&p.title, "Password for {s}@{s}", .{ h.user, h.label() }) catch "Password";
+        p.title_len = t.len;
+        p.dialog.show();
+    }
+
+    pub const Answer = struct { host_id: u64, password: []const u8 };
+
+    /// The password when the user gave it, valid for this frame; the caller
+    /// connects with it. Saved here when asked.
+    pub fn view(p: *PasswordPrompt, c: *ui.Context, store: *Store) ?Answer {
+        const d = ui.dialog(c, &p.dialog, .{ .width = .{ .px = 380 } }) orelse return null;
+        defer d.end();
+        ui.text(c, p.title[0..p.title_len], .{ .size = 15, .weight = .semibold });
+        const r = ui.textField(c, &p.password, .{ .password = true, .width = .fill, .label = "Password", .placeholder = "Password" });
+        _ = ui.checkbox(c, "Save it, so a click connects next time", &p.remember);
+        ui.row(c, .{ .width = .fill, .gap = 8, .justify = .end });
+        if (ui.button(c, "Cancel", .{ .size = 12 }).clicked) p.dialog.close();
+        const go = ui.button(c, "Connect", .{ .size = 12, .variant = .primary }).clicked;
+        ui.end(c);
+        if (!go and !r.submitted) return null;
+        const pw = p.password.text();
+        if (pw.len == 0) return null;
+        if (p.remember) if (store.find(p.host_id)) |h| {
+            var buf: [32]u8 = undefined;
+            myzig.secrets.set(store.gpa, store_mod.secret_service, h.secretAccount(&buf), pw) catch {};
+        };
+        p.dialog.close();
+        // The buffer lives on, with what the caller reads this frame.
+        return .{ .host_id = p.host_id, .password = c.print("{s}", .{pw}) };
+    }
+};

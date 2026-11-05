@@ -1,0 +1,373 @@
+//! What the app keeps between launches: the hosts and the host keys it has
+//! seen, as one JSON file in the app's data directory. Passwords never go in
+//! it: they're in the system's keychain (`myzig.secrets`; the Credential
+//! Manager on Windows), by the host's id.
+const std = @import("std");
+const myzig = @import("myzig");
+
+pub const Protocol = enum { ssh, ftp };
+
+pub const Host = struct {
+    id: u64 = 0,
+    /// What the list shows; the address when empty.
+    name: []const u8 = "",
+    group: []const u8 = "",
+    host: []const u8 = "",
+    port: u16 = 22,
+    user: []const u8 = "",
+    protocol: Protocol = .ssh,
+    /// Where the files tab starts; the login's directory when empty.
+    start_dir: []const u8 = "",
+    last_used_ms: i64 = 0,
+
+    pub fn label(h: Host) []const u8 {
+        return if (h.name.len > 0) h.name else h.host;
+    }
+
+    pub fn secretAccount(h: Host, buf: []u8) []const u8 {
+        return std.fmt.bufPrint(buf, "host-{d}", .{h.id}) catch "";
+    }
+};
+
+/// A host key the user accepted, trust on first use, as ~/.ssh/known_hosts.
+pub const KnownHost = struct {
+    /// `host:port`.
+    address: []const u8,
+    algorithm: []const u8,
+    fingerprint: []const u8,
+};
+
+pub const Accent = enum { blue, purple, pink, red, orange, green, teal };
+
+/// The terminal's color themes offered, by the names Ghostty ships them under.
+/// The first follows the app's light or dark.
+pub const terminal_themes = [_][]const u8{
+    "Follow the App",
+    "Catppuccin Mocha",
+    "Catppuccin Latte",
+    "Dracula",
+    "Nord",
+    "TokyoNight",
+    "Gruvbox Dark",
+    "Gruvbox Light",
+    "One Half Dark",
+    "One Half Light",
+    "Rose Pine",
+    "Monokai Pro",
+    "Night Owl",
+    "GitHub Dark Default",
+    "GitHub Light Default",
+};
+
+/// How the app looks.
+pub const Prefs = struct {
+    appearance: myzig.Appearance = .system,
+    accent: Accent = .blue,
+    /// An index into `terminal_themes`.
+    terminal: usize = 0,
+};
+
+/// `Prefs` in the file: as words, so that a value this version doesn't know
+/// falls back to the default rather than costing the whole file its hosts.
+const FilePrefs = struct {
+    appearance: []const u8 = "system",
+    accent: []const u8 = "blue",
+    terminal: []const u8 = "",
+};
+
+const File = struct {
+    hosts: []const Host = &.{},
+    known_hosts: []const KnownHost = &.{},
+    settings: FilePrefs = .{},
+};
+
+fn prefsFromFile(f: FilePrefs) Prefs {
+    var p: Prefs = .{};
+    if (std.meta.stringToEnum(myzig.Appearance, f.appearance)) |a| p.appearance = a;
+    if (std.meta.stringToEnum(Accent, f.accent)) |a| p.accent = a;
+    for (terminal_themes[1..], 1..) |name, i| {
+        if (std.mem.eql(u8, name, f.terminal)) p.terminal = i;
+    }
+    return p;
+}
+
+fn prefsToFile(p: Prefs) FilePrefs {
+    return .{
+        .appearance = @tagName(p.appearance),
+        .accent = @tagName(p.accent),
+        .terminal = if (p.terminal == 0) "" else terminal_themes[p.terminal],
+    };
+}
+
+/// Where passwords go. A headless run has its own: its hosts file is temporary,
+/// so its ids start over and would replace the passwords of real hosts.
+pub var secret_service: []const u8 = "myconnection";
+
+/// What a key is to us.
+pub const Trust = enum { unknown, trusted, changed };
+
+pub const Store = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    path: ?[]const u8,
+    /// Each host's strings are its own, allocated with `gpa`.
+    hosts: std.ArrayList(Host) = .empty,
+    known: std.ArrayList(KnownHost) = .empty,
+    next_id: u64 = 1,
+    prefs: Prefs = .{},
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, path: ?[]const u8) Store {
+        return .{ .gpa = gpa, .io = io, .path = path };
+    }
+
+    pub fn deinit(s: *Store) void {
+        for (s.hosts.items) |h| s.freeHost(h);
+        s.hosts.deinit(s.gpa);
+        for (s.known.items) |k| s.freeKnown(k);
+        s.known.deinit(s.gpa);
+    }
+
+    fn freeHost(s: *Store, h: Host) void {
+        s.gpa.free(h.name);
+        s.gpa.free(h.group);
+        s.gpa.free(h.host);
+        s.gpa.free(h.user);
+        s.gpa.free(h.start_dir);
+    }
+
+    fn freeKnown(s: *Store, k: KnownHost) void {
+        s.gpa.free(k.address);
+        s.gpa.free(k.algorithm);
+        s.gpa.free(k.fingerprint);
+    }
+
+    fn dupeHost(s: *Store, h: Host) !Host {
+        var o = h;
+        o.name = try s.gpa.dupe(u8, h.name);
+        o.group = try s.gpa.dupe(u8, h.group);
+        o.host = try s.gpa.dupe(u8, h.host);
+        o.user = try s.gpa.dupe(u8, h.user);
+        o.start_dir = try s.gpa.dupe(u8, h.start_dir);
+        return o;
+    }
+
+    /// Reads the file, if there is one. A file it can't read leaves the store
+    /// empty, and is kept aside rather than overwritten by the next save.
+    pub fn load(s: *Store) void {
+        const path = s.path orelse return;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(s.io, path, s.gpa, .limited(16 << 20)) catch return;
+        defer s.gpa.free(bytes);
+        s.loadFrom(bytes) catch |e| {
+            if (!@import("builtin").is_test) std.log.warn("{s}: {s}", .{ path, @errorName(e) });
+            const aside = std.mem.concat(s.gpa, u8, &.{ path, ".broken" }) catch return;
+            defer s.gpa.free(aside);
+            const cwd = std.Io.Dir.cwd();
+            cwd.rename(path, cwd, aside, s.io) catch {};
+        };
+    }
+
+    pub fn loadFrom(s: *Store, bytes: []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena.deinit();
+        const f = try std.json.parseFromSliceLeaky(File, arena.allocator(), bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        for (f.hosts) |h| {
+            try s.hosts.append(s.gpa, try s.dupeHost(h));
+            s.next_id = @max(s.next_id, h.id + 1);
+        }
+        for (f.known_hosts) |k| try s.remember(k.address, k.algorithm, k.fingerprint);
+        s.prefs = prefsFromFile(f.settings);
+    }
+
+    pub fn toJson(s: *Store, gpa: std.mem.Allocator) ![]u8 {
+        return std.json.Stringify.valueAlloc(gpa, File{ .hosts = s.hosts.items, .known_hosts = s.known.items, .settings = prefsToFile(s.prefs) }, .{ .whitespace = .indent_2 });
+    }
+
+    /// Writes the file: to a temporary one first, so a crash can't leave half.
+    pub fn save(s: *Store) void {
+        const path = s.path orelse return;
+        const json = s.toJson(s.gpa) catch return;
+        defer s.gpa.free(json);
+        const tmp = std.mem.concat(s.gpa, u8, &.{ path, ".tmp" }) catch return;
+        defer s.gpa.free(tmp);
+        const cwd = std.Io.Dir.cwd();
+        cwd.writeFile(s.io, .{ .sub_path = tmp, .data = json }) catch |e| {
+            std.log.warn("saving hosts: {s}", .{@errorName(e)});
+            return;
+        };
+        cwd.rename(tmp, cwd, path, s.io) catch |e| std.log.warn("saving hosts: {s}", .{@errorName(e)});
+    }
+
+    pub fn find(s: *Store, id: u64) ?*Host {
+        for (s.hosts.items) |*h| if (h.id == id) return h;
+        return null;
+    }
+
+    /// Adds `h` as a new host, or replaces the host with its id. The id it
+    /// has now. The strings are copied.
+    pub fn put(s: *Store, h: Host) !u64 {
+        var copy = try s.dupeHost(h);
+        errdefer s.freeHost(copy);
+        if (copy.id != 0) {
+            if (s.find(copy.id)) |old| {
+                s.freeHost(old.*);
+                old.* = copy;
+                s.save();
+                return copy.id;
+            }
+        }
+        copy.id = s.next_id;
+        s.next_id += 1;
+        try s.hosts.append(s.gpa, copy);
+        s.save();
+        return copy.id;
+    }
+
+    /// Removes a host and its password.
+    pub fn remove(s: *Store, id: u64) void {
+        for (s.hosts.items, 0..) |h, i| if (h.id == id) {
+            var buf: [32]u8 = undefined;
+            _ = myzig.secrets.delete(secret_service, h.secretAccount(&buf)) catch {};
+            s.freeHost(h);
+            _ = s.hosts.orderedRemove(i);
+            s.save();
+            return;
+        };
+    }
+
+    pub fn trust(s: *const Store, address: []const u8, algorithm: []const u8, fingerprint: []const u8) Trust {
+        var seen = false;
+        for (s.known.items) |k| {
+            if (!std.mem.eql(u8, k.address, address)) continue;
+            seen = true;
+            if (std.mem.eql(u8, k.algorithm, algorithm) and std.mem.eql(u8, k.fingerprint, fingerprint)) return .trusted;
+        }
+        return if (seen) .changed else .unknown;
+    }
+
+    /// Keeps a key the user accepted. One that was there for this address
+    /// goes: this is the key now.
+    pub fn remember(s: *Store, address: []const u8, algorithm: []const u8, fingerprint: []const u8) !void {
+        const k: KnownHost = .{
+            .address = try s.gpa.dupe(u8, address),
+            .algorithm = try s.gpa.dupe(u8, algorithm),
+            .fingerprint = try s.gpa.dupe(u8, fingerprint),
+        };
+        var i: usize = 0;
+        while (i < s.known.items.len) {
+            if (std.mem.eql(u8, s.known.items[i].address, address)) {
+                s.freeKnown(s.known.orderedRemove(i));
+            } else i += 1;
+        }
+        try s.known.append(s.gpa, k);
+    }
+};
+
+test "hosts and keys survive a round trip, without passwords" {
+    const gpa = std.testing.allocator;
+    var a: Store = .init(gpa, std.testing.io, null);
+    defer a.deinit();
+    const id = try a.put(.{ .name = "web", .host = "1.2.3.4", .port = 2200, .user = "root", .group = "prod" });
+    try a.remember("1.2.3.4:2200", "ssh-ed25519", "SHA256:abc");
+    const json = try a.toJson(gpa);
+    defer gpa.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "password") == null);
+
+    var b: Store = .init(gpa, std.testing.io, null);
+    defer b.deinit();
+    try b.loadFrom(json);
+    const h = b.find(id).?;
+    try std.testing.expectEqualStrings("web", h.name);
+    try std.testing.expectEqual(2200, h.port);
+    try std.testing.expectEqual(.trusted, b.trust("1.2.3.4:2200", "ssh-ed25519", "SHA256:abc"));
+    // New ids don't reuse old ones.
+    const next = try b.put(.{ .host = "x" });
+    try std.testing.expect(next > id);
+}
+
+test "settings survive a round trip" {
+    const gpa = std.testing.allocator;
+    var a: Store = .init(gpa, std.testing.io, null);
+    defer a.deinit();
+    a.prefs = .{ .appearance = .dark, .accent = .teal, .terminal = 4 };
+    const json = try a.toJson(gpa);
+    defer gpa.free(json);
+    var b: Store = .init(gpa, std.testing.io, null);
+    defer b.deinit();
+    try b.loadFrom(json);
+    try std.testing.expectEqual(.dark, b.prefs.appearance);
+    try std.testing.expectEqual(.teal, b.prefs.accent);
+    try std.testing.expectEqual(4, b.prefs.terminal);
+}
+
+test "a file from before settings loads, and unknown settings keep the hosts" {
+    const gpa = std.testing.allocator;
+    var old: Store = .init(gpa, std.testing.io, null);
+    defer old.deinit();
+    try old.loadFrom("{\"hosts\":[{\"id\":1,\"host\":\"h\"}],\"known_hosts\":[]}");
+    try std.testing.expectEqual(1, old.hosts.items.len);
+    try std.testing.expectEqual(.system, old.prefs.appearance);
+
+    var odd: Store = .init(gpa, std.testing.io, null);
+    defer odd.deinit();
+    try odd.loadFrom("{\"hosts\":[{\"id\":1,\"host\":\"h\"}],\"settings\":{\"appearance\":\"sepia\",\"accent\":\"gold\",\"terminal\":\"Gone\"}}");
+    try std.testing.expectEqual(1, odd.hosts.items.len);
+    try std.testing.expectEqual(.system, odd.prefs.appearance);
+    try std.testing.expectEqual(.blue, odd.prefs.accent);
+    try std.testing.expectEqual(0, odd.prefs.terminal);
+}
+
+test "what's saved to disk loads again, and a broken file is kept aside" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [1024]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const path = try std.fs.path.join(gpa, &.{ buf[0..n], "hosts.json" });
+    defer gpa.free(path);
+
+    var a: Store = .init(gpa, io, path);
+    a.prefs.appearance = .dark;
+    const id = try a.put(.{ .name = "t\u{1ec7}p", .host = "h", .user = "root" });
+    a.deinit();
+
+    var b: Store = .init(gpa, io, path);
+    b.load();
+    try std.testing.expectEqualStrings("t\u{1ec7}p", b.find(id).?.name);
+    try std.testing.expectEqual(.dark, b.prefs.appearance);
+    b.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "hosts.json", .data = "{ not json" });
+    var c: Store = .init(gpa, io, path);
+    c.load();
+    try std.testing.expectEqual(0, c.hosts.items.len);
+    c.deinit();
+    const kept = try tmp.dir.readFileAlloc(io, "hosts.json.broken", gpa, .limited(1024));
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings("{ not json", kept);
+}
+
+test "a key that changed isn't trusted, and accepting it replaces the old" {
+    const gpa = std.testing.allocator;
+    var s: Store = .init(gpa, std.testing.io, null);
+    defer s.deinit();
+    try std.testing.expectEqual(.unknown, s.trust("h:22", "ssh-ed25519", "SHA256:a"));
+    try s.remember("h:22", "ssh-ed25519", "SHA256:a");
+    try std.testing.expectEqual(.changed, s.trust("h:22", "ssh-ed25519", "SHA256:b"));
+    try std.testing.expectEqual(.changed, s.trust("h:22", "rsa-sha2-256", "SHA256:a"));
+    try std.testing.expectEqual(.unknown, s.trust("other:22", "ssh-ed25519", "SHA256:a"));
+    try s.remember("h:22", "ssh-ed25519", "SHA256:b");
+    try std.testing.expectEqual(.trusted, s.trust("h:22", "ssh-ed25519", "SHA256:b"));
+    try std.testing.expectEqual(1, s.known.items.len);
+}
+
+test "editing a host keeps its id, and frees what it replaces" {
+    const gpa = std.testing.allocator;
+    var s: Store = .init(gpa, std.testing.io, null);
+    defer s.deinit();
+    const id = try s.put(.{ .name = "a", .host = "h" });
+    const again = try s.put(.{ .id = id, .name = "b", .host = "h" });
+    try std.testing.expectEqual(id, again);
+    try std.testing.expectEqual(1, s.hosts.items.len);
+    try std.testing.expectEqualStrings("b", s.find(id).?.name);
+}

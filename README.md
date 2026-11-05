@@ -1,0 +1,75 @@
+# myconnection
+
+App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
+[myzig](../myzig): UI vẽ bằng GPU, không webview, không phụ thuộc `ssh.exe`.
+
+- **Host đã lưu:** bấm một lần là vào, không phải nhập lại password. Password
+  nằm trong kho bí mật của hệ thống (Windows Credential Manager), không nằm
+  trong file cấu hình.
+- **Terminal SSH:** màu, phím, chuột, cuộn lại, đổi kích thước và chương trình
+  toàn màn hình như `vim`, `htop` (dùng libghostty-vt của plugin `terminal`).
+  Mỗi host có thể mở nhiều phiên.
+- **File:** hai cột máy tính / server, truyền qua **SFTP**, **SCP** hoặc **FTP**,
+  cả file lẫn thư mục, có hàng đợi, tiến độ, tốc độ và nút huỷ. Kéo file từ
+  Explorer thả vào cửa sổ để upload.
+
+## Chạy
+
+Cần Zig 0.17.0 và `../myzig` nằm cạnh thư mục này.
+
+```sh
+zig build run                                  # chạy thử
+zig build test                                 # unit test
+# bản dùng thật, có logo (resources/icon.png) và bộ cài:
+(cd ../myzig/cli && zig build run -- build ../../myconnection --optimize safe)
+```
+
+Bản dùng thật nằm ở `dist/windows-x86_64/`; `zig build` thường cho file trong
+`zig-out/bin/`, không có logo. Lần đầu kết nối SSH, app tải
+`ghostty-vt.dll` (có kiểm tra SHA-256) về `%LOCALAPPDATA%\myzig\natives`, nên
+lần đó cần có mạng.
+
+## Dùng
+
+1. **New Host**: nhập địa chỉ, port, user, password rồi bấm **Save and Connect**.
+2. Lần đầu vào một server, app hiện fingerprint của host key để bạn xác nhận.
+   Từ đó về sau chỉ cần bấm vào host.
+3. Tab **Terminal** là shell, tab **Files** là truyền file. Chọn file (Ctrl/Shift
+   để chọn nhiều) rồi bấm **Upload** / **Download**, hoặc nhấp đúp vào file.
+4. Chuột phải vào host hoặc file để có thêm lệnh. `Ctrl+Shift+W` đóng tab.
+5. Nút hình tròn nửa đen nửa trắng cạnh **New Host** (hoặc `Ctrl+,`) mở **Settings**:
+   sáng/tối, màu nhấn và bảng màu terminal. Chọn là áp dụng ngay và được lưu lại.
+
+Danh sách host nằm ở `%APPDATA%\myconnection\hosts.json`.
+
+## An toàn
+
+- **Host key** được ghi nhớ lần đầu, như `known_hosts`. Nếu key đổi, app chặn lại
+  và cảnh báo trước khi gửi password; nhấn Enter ở hộp thoại đó sẽ ngắt kết nối.
+- **FTP không mã hoá:** password và file đi dạng rõ, app có cảnh báo. Nên dùng
+  SFTP nếu server hỗ trợ.
+- Tải về ghi ra file `.part`, xong mới đổi tên, nên lỗi giữa chừng không làm hỏng
+  file cũ. Upload thì ghi đè trực tiếp lên file trên server.
+- Tải cả thư mục về: mục nào user trên server không có quyền đọc sẽ bị bỏ qua và
+  liệt kê dưới dòng transfer, phần còn lại vẫn tải tiếp. Quyền này do server quyết
+  định, chạy app bằng quyền admin không thay đổi được.
+- Xoá ở máy tính là chuyển vào Recycle Bin. Xoá trên server là xoá hẳn, có hỏi
+  trước.
+
+## Chưa có
+
+- Đăng nhập bằng SSH key, SSH agent (hiện chỉ có password và
+  keyboard-interactive).
+- FTPS, jump host, port forwarding.
+- Thuật toán cũ dùng SHA-1 (`ssh-rsa`), và host key RSA trên 4096 bit.
+
+## Cấu trúc
+
+| | |
+|---|---|
+| `src/ssh/` | SSH-2 client viết bằng `std.crypto`: key exchange, cipher, channel |
+| `src/sftp.zig`, `scp.zig`, `ftp.zig`, `remote.zig` | Các giao thức file, thao tác đệ quy |
+| `src/session.zig`, `term_tab.zig`, `files_tab.zig`, `file_pane.zig` | Một kết nối và các tab của nó |
+| `src/browser.zig`, `transfers.zig` | Việc chạy nền của từng cột file, hàng đợi truyền |
+| `src/app.zig`, `host_form.zig`, `store.zig` | Cửa sổ, form host, lưu trữ |
+| `tools/` | Kiểm tra với server thật ([hướng dẫn](tools/README.md)) |

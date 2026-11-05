@@ -1,0 +1,18 @@
+//! An SSH-2 client in Zig, on the standard library's cryptography alone.
+const conn = @import("conn.zig");
+
+pub const Conn = conn.Conn;
+pub const Channel = conn.Channel;
+pub const Options = conn.Options;
+pub const Verifier = conn.Verifier;
+pub const HostKeyInfo = conn.HostKeyInfo;
+pub const Negotiated = conn.Negotiated;
+pub const hostkey = @import("hostkey.zig");
+pub const wire = @import("wire.zig");
+
+test {
+    _ = @import("wire.zig");
+    _ = @import("cipher.zig");
+    _ = @import("kex.zig");
+    _ = @import("hostkey.zig");
+}

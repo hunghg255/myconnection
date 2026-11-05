@@ -1,0 +1,313 @@
+//! One open connection, a tab of the window: connecting in a thread, asking the
+//! user about a host key, then its terminal and its files. Threads write under
+//! `lock` and wake the window; `poll`, each frame on the main thread, acts on
+//! what they wrote.
+const std = @import("std");
+const myzig = @import("myzig");
+const ssh = @import("ssh");
+const files = @import("files");
+const terminal = @import("terminal");
+const store_mod = @import("store.zig");
+const Store = store_mod.Store;
+const Host = store_mod.Host;
+const link_mod = @import("link.zig");
+const Link = link_mod.Link;
+const TermTab = @import("term_tab.zig").TermTab;
+const FilesTab = @import("files_tab.zig").FilesTab;
+const wake = @import("wake.zig");
+const Io = std.Io;
+
+pub const Phase = enum { connecting, ready, failed };
+pub const Mode = enum { terminal, files };
+
+/// A host key waiting for the user's word.
+pub const KeyPrompt = struct {
+    algorithm: [64]u8 = undefined,
+    algorithm_len: usize = 0,
+    fingerprint: [64]u8 = undefined,
+    fingerprint_len: usize = 0,
+    /// Worked out on the main thread, with the store.
+    trust: ?store_mod.Trust = null,
+
+    pub fn algorithmText(p: *const KeyPrompt) []const u8 {
+        return p.algorithm[0..p.algorithm_len];
+    }
+
+    pub fn fingerprintText(p: *const KeyPrompt) []const u8 {
+        return p.fingerprint[0..p.fingerprint_len];
+    }
+};
+
+pub const Session = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    id: u64,
+    // Copies: the host may be edited while this is open.
+    host_id: u64,
+    name: []u8,
+    address: []u8,
+    host: []u8,
+    port: u16,
+    user: []u8,
+    start_dir: []u8,
+    protocol: store_mod.Protocol,
+    password: []u8,
+
+    phase: Phase = .connecting,
+    mode: Mode = .terminal,
+    /// The terminal takes the keyboard in the next frame it shows.
+    want_focus: bool = true,
+    /// Why it failed: static text, or `failure_buf`.
+    failure: []const u8 = "",
+    /// The password was what failed: ask for another.
+    wants_password: bool = false,
+    title: ?[]u8 = null,
+
+    thread: ?std.Thread = null,
+    lock: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    /// What the thread found, under `lock`.
+    thread_done: bool = false,
+    thread_err: ?anyerror = null,
+    conn: ?*ssh.Conn = null,
+    /// The shell's channel, until a terminal takes it.
+    shell: ?*ssh.Channel = null,
+    prompt: ?KeyPrompt = null,
+    answer: ?bool = null,
+    /// Closing it: whatever the thread still asks is answered no.
+    abandoned: bool = false,
+
+    term: ?*TermTab = null,
+    files_tab: ?*FilesTab = null,
+
+    pub fn create(gpa: std.mem.Allocator, io: Io, id: u64, h: Host, password: []const u8) !*Session {
+        const s = try gpa.create(Session);
+        errdefer gpa.destroy(s);
+        s.* = .{
+            .gpa = gpa,
+            .io = io,
+            .id = id,
+            .host_id = h.id,
+            .name = try gpa.dupe(u8, h.label()),
+            .address = try std.fmt.allocPrint(gpa, "{s}:{d}", .{ h.host, h.port }),
+            .host = try gpa.dupe(u8, h.host),
+            .port = h.port,
+            .user = try gpa.dupe(u8, h.user),
+            .start_dir = try gpa.dupe(u8, h.start_dir),
+            .protocol = h.protocol,
+            .password = try gpa.dupe(u8, password),
+            .mode = if (h.protocol == .ftp) .files else .terminal,
+        };
+        s.startThread();
+        return s;
+    }
+
+    fn startThread(s: *Session) void {
+        s.phase = .connecting;
+        s.failure = "";
+        s.wants_password = false;
+        s.thread_done = false;
+        s.thread_err = null;
+        s.answer = null;
+        s.prompt = null;
+        s.thread = std.Thread.spawn(.{ .stack_size = 1 << 20 }, connectLoop, .{s}) catch |err| {
+            s.phase = .failed;
+            s.failure = link_mod.describe(err);
+            return;
+        };
+    }
+
+    /// Whether `destroy` would wait: the connect thread is in the network.
+    /// Closing a tab then just hides it; `reap` frees it when that ends.
+    pub fn stillConnecting(s: *Session) bool {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        return s.thread != null and !s.thread_done;
+    }
+
+    /// Answers anything the connect thread waits for: nobody's there to.
+    pub fn abandon(s: *Session) void {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        s.abandoned = true;
+        s.cond.broadcast(s.io);
+    }
+
+    pub fn destroy(s: *Session) void {
+        s.abandon();
+        // First the connection, so nothing below waits on the network.
+        if (s.conn) |c| c.shutdown();
+        if (s.thread) |t| t.join();
+        if (s.term) |t| t.destroy();
+        if (s.shell) |ch| ch.close();
+        if (s.files_tab) |f| f.destroy();
+        if (s.conn) |c| c.destroy();
+        std.crypto.secureZero(u8, s.password);
+        s.gpa.free(s.password);
+        s.gpa.free(s.name);
+        s.gpa.free(s.address);
+        s.gpa.free(s.host);
+        s.gpa.free(s.user);
+        s.gpa.free(s.start_dir);
+        if (s.title) |t| s.gpa.free(t);
+        s.gpa.destroy(s);
+    }
+
+    /// Connects again, with this password when given. Main thread.
+    pub fn reconnect(s: *Session, password: ?[]const u8) void {
+        if (s.stillConnecting()) return;
+        if (s.conn) |c| c.shutdown();
+        if (s.thread) |t| t.join();
+        s.thread = null;
+        if (s.term) |t| t.destroy();
+        s.term = null;
+        if (s.shell) |ch| ch.close();
+        s.shell = null;
+        if (s.files_tab) |f| f.destroy();
+        s.files_tab = null;
+        if (s.conn) |c| c.destroy();
+        s.conn = null;
+        if (password) |pw| {
+            const copy = s.gpa.dupe(u8, pw) catch return;
+            std.crypto.secureZero(u8, s.password);
+            s.gpa.free(s.password);
+            s.password = copy;
+        }
+        s.startThread();
+    }
+
+    fn connectLoop(s: *Session) void {
+        var conn: ?*ssh.Conn = null;
+        var shell: ?*ssh.Channel = null;
+        const result = s.connectOnce(&conn, &shell);
+        s.lock.lockUncancelable(s.io);
+        s.thread_done = true;
+        s.conn = conn;
+        s.shell = shell;
+        if (result) |_| {} else |err| s.thread_err = err;
+        s.lock.unlock(s.io);
+        wake.post();
+    }
+
+    fn connectOnce(s: *Session, out: *?*ssh.Conn, shell: *?*ssh.Channel) !void {
+        switch (s.protocol) {
+            .ssh => {
+                // The terminal's emulator, downloaded once on first use.
+                const lib = try terminal.download.fetch(s.gpa, s.io, "libghostty-vt");
+                s.gpa.free(lib);
+                out.* = try ssh.Conn.connect(s.gpa, s.io, .{
+                    .host = s.host,
+                    .port = s.port,
+                    .user = s.user,
+                    .password = s.password,
+                    .verifier = .{ .ctx = s, .func = verifyHostKey },
+                });
+                shell.* = try TermTab.openShell(out.*.?);
+            },
+            .ftp => {
+                // A login to find out now, not at the first listing.
+                const f = try files.ftp.Ftp.connect(s.gpa, s.io, .{ .host = s.host, .port = s.port, .user = s.user, .password = s.password });
+                f.deinit();
+            },
+        }
+    }
+
+    /// On the connection's reading task: waits for the main thread, which
+    /// knows the store and can ask the user.
+    fn verifyHostKey(ctx: ?*anyopaque, info: ssh.HostKeyInfo) bool {
+        const s: *Session = @ptrCast(@alignCast(ctx.?));
+        var p: KeyPrompt = .{};
+        p.algorithm_len = @min(info.algorithm.len, p.algorithm.len);
+        @memcpy(p.algorithm[0..p.algorithm_len], info.algorithm[0..p.algorithm_len]);
+        p.fingerprint_len = @min(info.fingerprint.len, p.fingerprint.len);
+        @memcpy(p.fingerprint[0..p.fingerprint_len], info.fingerprint[0..p.fingerprint_len]);
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        s.prompt = p;
+        s.answer = null;
+        wake.post();
+        while (s.answer == null and !s.abandoned) s.cond.waitUncancelable(s.io, &s.lock);
+        s.prompt = null;
+        return !s.abandoned and s.answer.?;
+    }
+
+    /// The user's word on the host key. Main thread.
+    pub fn answerKey(s: *Session, store: *Store, accept: bool) void {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        const p = s.prompt orelse return;
+        if (accept) {
+            store.remember(s.address, p.algorithmText(), p.fingerprintText()) catch {};
+            store.save();
+        }
+        s.answer = accept;
+        s.cond.broadcast(s.io);
+    }
+
+    /// The host key to ask about, if any. A key already trusted is answered
+    /// here, without the user. Main thread.
+    pub fn pendingPrompt(s: *Session, store: *Store) ?KeyPrompt {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        if (s.prompt == null or s.answer != null) return null;
+        const p = &s.prompt.?;
+        if (p.trust == null) p.trust = store.trust(s.address, p.algorithmText(), p.fingerprintText());
+        if (p.trust.? == .trusted) {
+            s.answer = true;
+            s.cond.broadcast(s.io);
+            return null;
+        }
+        return p.*;
+    }
+
+    /// Moves on from what the thread found. Main thread.
+    pub fn poll(s: *Session) void {
+        if (s.phase == .connecting) {
+            s.lock.lockUncancelable(s.io);
+            const done = s.thread_done;
+            const err = s.thread_err;
+            s.lock.unlock(s.io);
+            if (!done) return;
+            if (s.thread) |t| t.join();
+            s.thread = null;
+            if (err) |e| return s.fail(e);
+            s.begin() catch |e| s.fail(e);
+            return;
+        }
+        if (s.term) |t| if (t.takeTitle()) |title| {
+            if (s.title) |old| s.gpa.free(old);
+            s.title = title;
+        };
+    }
+
+    fn fail(s: *Session, err: anyerror) void {
+        s.phase = .failed;
+        s.failure = link_mod.describe(err);
+        s.wants_password = err == error.AuthFailed;
+    }
+
+    fn begin(s: *Session) !void {
+        const link: Link = switch (s.protocol) {
+            .ssh => .{ .ssh = s.conn.? },
+            .ftp => .{ .ftp = .{ .host = s.host, .port = s.port, .user = s.user, .password = s.password } },
+        };
+        if (s.protocol == .ssh) {
+            const ch = s.shell.?;
+            s.term = try TermTab.create(s.gpa, s.io, ch, s.conn.?.banner.items);
+            s.shell = null;
+        }
+        s.files_tab = try FilesTab.create(s.gpa, s.io, link, s.start_dir);
+        s.phase = .ready;
+        s.want_focus = true;
+    }
+
+    /// The shell or the connection ended, while the tab stays open.
+    pub fn ended(s: *Session) bool {
+        if (s.term) |t| return t.ended.load(.acquire);
+        return false;
+    }
+
+    pub fn tabTitle(s: *const Session) []const u8 {
+        return s.name;
+    }
+};

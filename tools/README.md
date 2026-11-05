@@ -1,0 +1,44 @@
+# Checks against real servers
+
+`zig build test` needs nothing. `zig build e2e` needs servers: OpenSSH (one
+per restricted algorithm) and vsftpd, in a throwaway container bound to
+localhost. Its user and password exist only in there.
+
+```sh
+docker build -t myconnection-testserver tools/testserver
+docker run -d --name myconn-test \
+  -p 127.0.0.1:2222:22 -p 127.0.0.1:2121:21 -p 127.0.0.1:21100-21110:21100-21110 \
+  -p 127.0.0.1:2301-2306:2301-2306 -p 127.0.0.1:2311-2313:2311-2313 \
+  -p 127.0.0.1:2321-2324:2321-2324 -p 127.0.0.1:2331:2331 myconnection-testserver
+
+zig build e2e -Doptimize=ReleaseSafe -- 127.0.0.1 "test pass!123"
+```
+
+What it checks: every cipher, MAC, key exchange and host key type against
+OpenSSH; a wrong password and a refused key; a shell with a PTY and a resize;
+checksums of large transfers both ways, with rekeys the server and the client
+start; a server that goes silent; and whole directory trees over SFTP, SCP and
+FTP, with Unicode names, cancels and refusals. Adding `denied` after the password
+runs only the check of a folder this user can read just part of.
+
+A server that goes silent mid-session takes a second terminal:
+
+```sh
+zig build e2e -Doptimize=ReleaseSafe -- 127.0.0.1 "test pass!123" stall
+docker pause myconn-test     # once it says "connected"
+docker unpause myconn-test   # afterwards
+```
+
+The app itself is driven offscreen, with no window shown; see
+`--myzig-script` in myzig's [testing docs](../../myzig/docs/ui/testing.md):
+
+```sh
+zig-out/bin/myconnection --myzig-snapshot=shot.png --myzig-script="click:New Host;..."
+```
+
+These runs use a temporary data directory, and keep their passwords in the
+credential store under `myconnection-test`, apart from your real hosts'. Delete
+what a run saved with `cmdkey /delete:myconnection-test/host-1`.
+
+The Bash tool on Windows mangles paths in `docker exec`; set
+`MSYS_NO_PATHCONV=1`.

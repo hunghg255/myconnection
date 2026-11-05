@@ -1,0 +1,637 @@
+//! Checks the protocols against real servers, outside the app. The servers are
+//! the throwaway container of tools/testserver; see tools/README.md.
+//!
+//!     zig build e2e -- 127.0.0.1 "test pass!123"
+const std = @import("std");
+const ssh = @import("ssh");
+const files = @import("files");
+const Conn = ssh.Conn;
+const Sftp = files.sftp.Sftp;
+const Ftp = files.ftp.Ftp;
+const remote = files.remote;
+const types = files.types;
+const scp = files.scp;
+const Dir = std.Io.Dir;
+
+var seen_fingerprint: [64]u8 = undefined;
+var seen_len: usize = 0;
+
+fn accept(_: ?*anyopaque, info: ssh.HostKeyInfo) bool {
+    @memcpy(seen_fingerprint[0..info.fingerprint.len], info.fingerprint);
+    seen_len = info.fingerprint.len;
+    return true;
+}
+
+fn refuse(_: ?*anyopaque, _: ssh.HostKeyInfo) bool {
+    return false;
+}
+
+const Ctx = struct { gpa: std.mem.Allocator, io: std.Io, host: []const u8, password: []const u8 };
+
+fn say(comptime fmt: []const u8, args: anytype) void {
+    std.debug.print(fmt ++ "\n", args);
+}
+
+fn connect(x: Ctx, port: u16) !*Conn {
+    return Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = port, .user = "testuser", .password = x.password, .verifier = .{ .func = accept } });
+}
+
+/// A command's output, through a channel.
+fn run(gpa: std.mem.Allocator, conn: *Conn, command: []const u8) ![]u8 {
+    const ch = try conn.openSession();
+    defer ch.close();
+    try ch.exec(command);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = try ch.read(&buf);
+        if (n == 0) break;
+        try out.appendSlice(gpa, buf[0..n]);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn expectEcho(x: Ctx, conn: *Conn) !void {
+    const out = try run(x.gpa, conn, "echo hello-$((40+2))");
+    defer x.gpa.free(out);
+    if (!std.mem.eql(u8, std.mem.trim(u8, out, "\n"), "hello-42")) {
+        say("unexpected output: {s}", .{out});
+        return error.WrongOutput;
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len < 3) {
+        say("usage: e2e HOST PASSWORD", .{});
+        std.process.exit(2);
+    }
+    const x: Ctx = .{ .gpa = gpa, .io = io, .host = args[1], .password = args[2] };
+    if (args.len > 3 and std.mem.eql(u8, args[3], "stall")) return stall(x);
+    if (args.len > 3 and std.mem.eql(u8, args[3], "denied")) return deniedTrees(x);
+
+    // Each server takes one algorithm: connecting proves ours works with it.
+    const matrix = [_]struct { port: u16, what: []const u8 }{
+        .{ .port = 2222, .what = "defaults" },
+        .{ .port = 2301, .what = "aes256-gcm" },
+        .{ .port = 2302, .what = "aes128-gcm" },
+        .{ .port = 2303, .what = "aes256-ctr + hmac-sha2-256" },
+        .{ .port = 2304, .what = "aes128-ctr + hmac-sha2-512" },
+        .{ .port = 2305, .what = "aes256-ctr + hmac-sha2-256-etm" },
+        .{ .port = 2306, .what = "aes128-ctr + hmac-sha2-512-etm" },
+        .{ .port = 2311, .what = "curve25519-sha256" },
+        .{ .port = 2312, .what = "ecdh-sha2-nistp256" },
+        .{ .port = 2313, .what = "diffie-hellman-group14-sha256" },
+        .{ .port = 2321, .what = "ssh-ed25519" },
+        .{ .port = 2322, .what = "ecdsa-sha2-nistp256" },
+        .{ .port = 2323, .what = "rsa-sha2-256" },
+        .{ .port = 2324, .what = "rsa-sha2-512" },
+    };
+    for (matrix) |m| {
+        const conn = connect(x, m.port) catch |err| {
+            say("FAIL {s} (port {d}): {s}", .{ m.what, m.port, @errorName(err) });
+            return err;
+        };
+        defer conn.destroy();
+        try expectEcho(x, conn);
+        const n = conn.negotiated;
+        say("ok   {s}: {s}, {s}, {s}, {s}", .{ m.what, n.kex, n.host_key, @tagName(n.cipher), @tagName(n.mac) });
+    }
+    say("host key seen: {s}", .{seen_fingerprint[0..seen_len]});
+
+    // A wrong password and a refused host key are errors, not hangs.
+    if (Conn.connect(gpa, io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = "wrong", .verifier = .{ .func = accept } })) |c| {
+        c.destroy();
+        return error.WrongPasswordAccepted;
+    } else |err| {
+        if (err != error.AuthFailed) return err;
+        say("ok   a wrong password: {s}", .{@errorName(err)});
+    }
+    if (Conn.connect(gpa, io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = x.password, .verifier = .{ .func = refuse } })) |c| {
+        c.destroy();
+        return error.RefusedKeyAccepted;
+    } else |err| {
+        if (err != error.HostKeyRejected) return err;
+        say("ok   a refused host key: {s}", .{@errorName(err)});
+    }
+
+    try shell(x);
+    try bigOutput(x, 2222, "plain");
+    try bigOutput(x, 2331, "server rekeys each 1 MB");
+    try clientRekey(x);
+    try idleClose(x);
+    try stalledHandshake(x);
+    try fileProtocols(x);
+    say("ALL PASSED", .{});
+}
+
+/// A terminal: a PTY, a shell, a resize, typed input.
+fn shell(x: Ctx) !void {
+    const conn = try connect(x, 2222);
+    defer conn.destroy();
+    const ch = try conn.openSession();
+    defer ch.close();
+    try ch.requestPty("xterm-256color", 80, 24, 640, 384);
+    try ch.requestShell();
+    try ch.windowChange(100, 30, 800, 480);
+    try ch.write("stty size; echo $TERM; exit 7\n");
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(x.gpa);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = try ch.read(&buf);
+        if (n == 0) break;
+        try out.appendSlice(x.gpa, buf[0..n]);
+    }
+    if (std.mem.indexOf(u8, out.items, "30 100") == null or std.mem.indexOf(u8, out.items, "xterm-256color") == null) {
+        say("shell output: {s}", .{out.items});
+        return error.WrongShellOutput;
+    }
+    const status = ch.waitExit();
+    if (status != 7) return error.WrongExitStatus;
+    say("ok   shell: PTY, resize, input, exit status {d}", .{status.?});
+}
+
+/// More than the window at once, hashed at both ends; the server's hash comes
+/// on the error stream, which proves that stream works too.
+fn bigOutput(x: Ctx, port: u16, what: []const u8) !void {
+    const conn = try connect(x, port);
+    defer conn.destroy();
+    const ch = try conn.openSession();
+    defer ch.close();
+    const mb = 24;
+    try ch.exec(std.fmt.comptimePrint("f=$(mktemp); head -c {d}M /dev/urandom > $f; sha256sum < $f >&2; cat $f; rm $f", .{mb}));
+    var sha = std.crypto.hash.sha2.Sha256.init(.{});
+    var total: usize = 0;
+    var buf: [64 << 10]u8 = undefined;
+    while (true) {
+        const n = try ch.read(&buf);
+        if (n == 0) break;
+        sha.update(buf[0..n]);
+        total += n;
+    }
+    if (total != mb << 20) {
+        say("got {d} bytes", .{total});
+        return error.WrongLength;
+    }
+    var digest: [32]u8 = undefined;
+    sha.final(&digest);
+    const want = std.fmt.bytesToHex(digest, .lower);
+    _ = ch.waitExit();
+    if (!std.mem.startsWith(u8, ch.stderrText(), &want)) {
+        say("server's checksum: {s}, ours: {s}", .{ ch.stderrText(), want });
+        return error.WrongChecksum;
+    }
+    say("ok   {d} MB down ({s}), checksum matches, {d} key exchange(s)", .{ mb, what, conn.kexes });
+    if (port == 2331 and conn.kexes < 3) return error.NoRekeyHappened;
+}
+
+/// Client-initiated rekeys under load both ways: a checksum of what was sent.
+fn clientRekey(x: Ctx) !void {
+    const conn = try Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = x.password, .verifier = .{ .func = accept }, .rekey_after = 1 << 20 });
+    defer conn.destroy();
+    const ch = try conn.openSession();
+    defer ch.close();
+    try ch.exec("sha256sum");
+    var block: [32 << 10]u8 = undefined;
+    for (&block, 0..) |*b, i| b.* = @truncate(i *% 7);
+    var sha = std.crypto.hash.sha2.Sha256.init(.{});
+    for (0..512) |_| {
+        try ch.write(&block);
+        sha.update(&block);
+    }
+    try ch.sendEof();
+    var out: [128]u8 = undefined;
+    var n: usize = 0;
+    while (true) {
+        const k = try ch.read(out[n..]);
+        if (k == 0) break;
+        n += k;
+    }
+    var digest: [32]u8 = undefined;
+    sha.final(&digest);
+    const want = std.fmt.bytesToHex(digest, .lower);
+    if (!std.mem.startsWith(u8, out[0..n], &want)) {
+        say("server's checksum: {s}, ours: {s}", .{ out[0..n], want });
+        return error.WrongChecksum;
+    }
+    if (conn.kexes < 5) return error.NoRekeyHappened;
+    say("ok   16 MB up, checksum matches, {d} key exchange(s) we started", .{conn.kexes});
+}
+
+/// Closing an idle connection doesn't wait on the blocked read.
+fn idleClose(x: Ctx) !void {
+    const conn = try connect(x, 2222);
+    const started = std.Io.Timestamp.now(x.io, .awake);
+    conn.destroy();
+    const ms = started.untilNow(x.io, .awake).toMilliseconds();
+    if (ms > 3000) {
+        say("closing took {d} ms", .{ms});
+        return error.SlowClose;
+    }
+    say("ok   closing an idle connection took {d} ms", .{ms});
+}
+
+/// Waits for a server that goes silent mid-session (`docker pause` it during
+/// this): keepalives notice, and whoever waits on the channel wakes. Writing
+/// and reading threads must both come back.
+fn stall(x: Ctx) !void {
+    const conn = try Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = x.password, .verifier = .{ .func = accept }, .keepalive = 1 });
+    const ch = try conn.openSession();
+    try ch.requestPty("xterm-256color", 80, 24, 640, 384);
+    try ch.requestShell();
+    say("connected: pause the server now", .{});
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = ch.read(&buf) catch break;
+        if (n == 0) break;
+    }
+    const failure = conn.failureOf();
+    say("the read came back: {s}", .{if (failure) |f| @errorName(f) else "no failure"});
+    const started = std.Io.Timestamp.now(x.io, .awake);
+    ch.close();
+    conn.destroy();
+    say("closed in {d} ms", .{started.untilNow(x.io, .awake).toMilliseconds()});
+    if (failure == null or failure.? != error.TimedOut) return error.WrongFailure;
+    say("ok   a silent server was noticed, and closing didn't wait on it", .{});
+}
+
+/// A server that accepts and then says nothing: the handshake gives up.
+fn stalledHandshake(x: Ctx) !void {
+    var addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try addr.listen(x.io, .{});
+    defer server.deinit(x.io);
+    const port = server.socket.address.getPort();
+    const started = std.Io.Timestamp.now(x.io, .awake);
+    if (Conn.connect(x.gpa, x.io, .{ .host = "127.0.0.1", .port = port, .user = "u", .password = "p", .verifier = .{ .func = accept }, .handshake_timeout = 2 })) |c| {
+        c.destroy();
+        return error.ConnectedToNothing;
+    } else |err| {
+        if (err != error.TimedOut) return err;
+    }
+    const ms = started.untilNow(x.io, .awake).toMilliseconds();
+    if (ms > 5000) return error.SlowTimeout;
+    say("ok   a silent server timed out after {d} ms", .{ms});
+}
+
+const Counter = struct {
+    bytes: std.atomic.Value(u64) = .init(0),
+    cancel_after: u64 = std.math.maxInt(u64),
+    skips: std.atomic.Value(u32) = .init(0),
+
+    fn progress(c: *Counter) types.Progress {
+        return .{ .ctx = c, .add_fn = add, .cancelled_fn = cancelled, .skipped_fn = skipped };
+    }
+
+    fn skipped(ctx: ?*anyopaque, what: []const u8) void {
+        const c: *Counter = @ptrCast(@alignCast(ctx.?));
+        _ = c.skips.fetchAdd(1, .monotonic);
+        say("     left out: {s}", .{what});
+    }
+
+    fn add(ctx: ?*anyopaque, n: u64) void {
+        const c: *Counter = @ptrCast(@alignCast(ctx.?));
+        _ = c.bytes.fetchAdd(n, .monotonic);
+    }
+
+    fn cancelled(ctx: ?*anyopaque) bool {
+        const c: *Counter = @ptrCast(@alignCast(ctx.?));
+        return c.bytes.load(.monotonic) >= c.cancel_after;
+    }
+};
+
+const test_dir = ".zig-cache/e2e-files";
+const unicode_name = "t\u{1ec7}p tin.txt";
+
+fn sha256OfFile(x: Ctx, path: []const u8) ![64]u8 {
+    const file = try Dir.cwd().openFile(x.io, path, .{});
+    defer file.close(x.io);
+    var sha = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [64 << 10]u8 = undefined;
+    var off: u64 = 0;
+    while (true) {
+        const n = try file.readPositional(x.io, &.{&buf}, off);
+        if (n == 0) break;
+        sha.update(buf[0..n]);
+        off += n;
+    }
+    var d: [32]u8 = undefined;
+    sha.final(&d);
+    return std.fmt.bytesToHex(d, .lower);
+}
+
+fn writeRandom(x: Ctx, path: []const u8, size: usize) !void {
+    const file = try Dir.cwd().createFile(x.io, path, .{});
+    defer file.close(x.io);
+    var buf: [64 << 10]u8 = undefined;
+    var off: usize = 0;
+    while (off < size) {
+        const n = @min(size - off, buf.len);
+        x.io.random(buf[0..n]);
+        try file.writePositionalAll(x.io, buf[0..n], off);
+        off += n;
+    }
+}
+
+fn expectSame(x: Ctx, a: []const u8, b: []const u8) !void {
+    const ha = try sha256OfFile(x, a);
+    const hb = try sha256OfFile(x, b);
+    if (!std.mem.eql(u8, &ha, &hb)) {
+        say("{s} and {s} differ", .{ a, b });
+        return error.FilesDiffer;
+    }
+}
+
+/// A tree to transfer: a big file, an empty one, a Unicode name, a subfolder.
+fn makeTree(x: Ctx, root: []const u8) !void {
+    const sub = try std.fmt.allocPrint(x.gpa, "{s}/sub dir", .{root});
+    defer x.gpa.free(sub);
+    try Dir.cwd().createDirPath(x.io, sub);
+    const names = [_]struct { n: []const u8, size: usize }{
+        .{ .n = "big.bin", .size = 8 << 20 },
+        .{ .n = "empty.txt", .size = 0 },
+        .{ .n = unicode_name, .size = 1000 },
+        .{ .n = "sub dir/inner.bin", .size = 70000 },
+    };
+    for (names) |f| {
+        const p = try std.fmt.allocPrint(x.gpa, "{s}/{s}", .{ root, f.n });
+        defer x.gpa.free(p);
+        try writeRandom(x, p, f.size);
+    }
+}
+
+fn expectTreesSame(x: Ctx, a_root: []const u8, b_root: []const u8) !void {
+    for ([_][]const u8{ "big.bin", "empty.txt", unicode_name, "sub dir/inner.bin" }) |n| {
+        const a = try std.fmt.allocPrint(x.gpa, "{s}/{s}", .{ a_root, n });
+        defer x.gpa.free(a);
+        const b = try std.fmt.allocPrint(x.gpa, "{s}/{s}", .{ b_root, n });
+        defer x.gpa.free(b);
+        try expectSame(x, a, b);
+    }
+}
+
+fn fsChecks(x: Ctx, fs: remote.Fs, what: []const u8, home: []const u8) !void {
+    const gpa = x.gpa;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const src = test_dir ++ "/src";
+    const base = try types.join(a, home, try std.fmt.allocPrint(a, "e2e-{s}", .{what}));
+    const back = try std.fmt.allocPrint(a, test_dir ++ "/back-{s}", .{what});
+    Dir.cwd().deleteTree(x.io, back) catch {};
+
+    // Up and down again, compared byte by byte through checksums.
+    const started = std.Io.Timestamp.now(x.io, .awake);
+    var up: Counter = .{};
+    try remote.uploadTree(fs, gpa, x.io, src, base, up.progress());
+    const total = try remote.localSize(gpa, x.io, src, .{});
+    if (up.bytes.load(.monotonic) != total) return error.WrongProgress;
+    const up_ms = started.untilNow(x.io, .awake).toMilliseconds();
+
+    const listed = try fs.list(a, base);
+    var saw_sub = false;
+    var saw_unicode = false;
+    for (listed) |e| {
+        if (std.mem.eql(u8, e.name, "sub dir")) saw_sub = e.is_dir;
+        if (std.mem.eql(u8, e.name, unicode_name)) saw_unicode = e.size == 1000;
+    }
+    if (listed.len != 4 or !saw_sub or !saw_unicode) {
+        for (listed) |e| say("  {s} dir={} size={d}", .{ e.name, e.is_dir, e.size });
+        return error.WrongListing;
+    }
+
+    const dir_entry: types.Entry = .{ .name = "", .is_dir = true };
+    if (try remote.remoteSize(fs, gpa, base, dir_entry, .{}) != total) return error.WrongRemoteSize;
+    var down: Counter = .{};
+    try remote.downloadTree(fs, gpa, x.io, base, back, dir_entry, down.progress());
+    if (down.bytes.load(.monotonic) != total) return error.WrongProgress;
+    try expectTreesSame(x, src, back);
+
+    // Rename, and a folder that's already there is no failure on upload.
+    const renamed = try types.join(a, base, "renamed.txt");
+    try fs.rename(try types.join(a, base, "empty.txt"), renamed);
+    try remote.uploadTree(fs, gpa, x.io, src, base, .{});
+
+    // A cancelled download keeps the channel usable and leaves no .part file.
+    var stop: Counter = .{ .cancel_after = 1 << 20 };
+    const partial = test_dir ++ "/partial.bin";
+    Dir.cwd().deleteFile(x.io, partial) catch {};
+    const big_remote = try types.join(a, base, "big.bin");
+    if (remote.downloadTree(fs, gpa, x.io, big_remote, partial, .{ .name = "" }, stop.progress())) {
+        return error.NotCancelled;
+    } else |err| if (err != error.Cancelled) return err;
+    if (Dir.cwd().statFile(x.io, test_dir ++ "/partial.bin.part", .{})) |_| return error.PartLeftBehind else |_| {}
+    if (fs.list(a, base)) |_| {} else |err| {
+        say("listing after a cancel: {s}", .{@errorName(err)});
+        return err;
+    }
+
+    // A failure reports, rather than passes.
+    if (fs.list(a, "/no/such/place")) |_| return error.ListedNothing else |_| {}
+    if (fs.remove("/no/such/file")) |_| return error.RemovedNothing else |_| {}
+
+    try remote.removeTree(fs, gpa, base, dir_entry, .{});
+    if (fs.isDir(base)) |still| {
+        if (still) return error.NotRemoved;
+    } else |_| {}
+    const secs = @max(@as(f64, @floatFromInt(up_ms)) / 1000, 0.001);
+    say("ok   {s}: tree up, listed, down, renamed, cancelled, removed ({d:.1} MB/s up)", .{ what, @as(f64, @floatFromInt(total)) / 1e6 / secs });
+}
+
+/// A folder this user can read only part of: what a real server's folder often
+/// is, with a service's data owned by root inside it.
+const denied_setup =
+    \\d=$HOME/e2e-denied; mkdir -p "$d/ok sub" "$d/locked dir"
+    \\echo aaa > "$d/a.txt"; echo bbb > "$d/ok sub/b.txt"; echo ccc > "$d/locked dir/c.txt"; echo sss > "$d/secret.txt"
+    \\ln -s /no/such/place "$d/dangling"
+    \\chmod 000 "$d/locked dir" "$d/secret.txt"
+;
+const denied_cleanup = "d=$HOME/e2e-denied; chmod -R u+rwx \"$d\"; rm -rf \"$d\"";
+
+fn exists(x: Ctx, path: []const u8) bool {
+    return if (Dir.cwd().statFile(x.io, path, .{})) |_| true else |_| false;
+}
+
+/// What a download of the folder above must leave behind, whichever protocol
+/// fetched it: all it could read, nothing it couldn't, and each left-out item
+/// reported.
+fn expectPartial(x: Ctx, root: []const u8, c: *const Counter, what: []const u8) !void {
+    const present = [_][]const u8{ "a.txt", "ok sub/b.txt" };
+    const absent = [_][]const u8{ "secret.txt", "secret.txt.part", "locked dir", "dangling", "dangling.part" };
+    for (present) |n| {
+        const q = try std.fmt.allocPrint(x.gpa, "{s}/{s}", .{ root, n });
+        defer x.gpa.free(q);
+        if (!exists(x, q)) {
+            say("{s}: {s} is missing", .{ what, n });
+            return error.ReadableFileMissing;
+        }
+    }
+    for (absent) |n| {
+        const q = try std.fmt.allocPrint(x.gpa, "{s}/{s}", .{ root, n });
+        defer x.gpa.free(q);
+        if (exists(x, q)) {
+            say("{s}: {s} shouldn't be there", .{ what, n });
+            return error.UnreadableFileThere;
+        }
+    }
+    const n = c.skips.load(.monotonic);
+    if (n != 3) {
+        say("{s}: {d} left out, not 3", .{ what, n });
+        return error.WrongSkips;
+    }
+}
+
+/// Over a file system: the folder goes down without what's refused, a refusal
+/// of what was asked for itself is an error, and this computer's own failures
+/// aren't taken for a server's.
+fn deniedFs(x: Ctx, fs: remote.Fs, what: []const u8, home: []const u8, denied: anyerror) !void {
+    const gpa = x.gpa;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const base = try types.join(a, home, "e2e-denied");
+    const local = try std.fmt.allocPrint(a, test_dir ++ "/denied-{s}", .{what});
+    const dir_entry: types.Entry = .{ .name = "", .is_dir = true };
+
+    _ = try remote.remoteSize(fs, gpa, base, dir_entry, .{});
+    var c: Counter = .{};
+    try remote.downloadTree(fs, gpa, x.io, base, local, dir_entry, c.progress());
+    try expectPartial(x, local, &c, what);
+
+    // Asked for directly, there's nothing to go on with.
+    const locked_local = try std.fmt.allocPrint(a, "{s}-locked", .{local});
+    const locked = try types.join(a, base, "locked dir");
+    if (remote.downloadTree(fs, gpa, x.io, locked, locked_local, dir_entry, .{})) |_| return error.DeniedFolderPassed else |err| {
+        if (err != denied) return err;
+    }
+    if (exists(x, locked_local)) return error.EmptyFolderLeft;
+    const secret_local = try std.fmt.allocPrint(a, "{s}-secret", .{local});
+    const secret = try types.join(a, base, "secret.txt");
+    if (remote.downloadTree(fs, gpa, x.io, secret, secret_local, .{ .name = "" }, .{})) |_| return error.DeniedFilePassed else |err| {
+        if (err != denied) return err;
+    }
+    if (exists(x, secret_local) or exists(x, try std.fmt.allocPrint(a, "{s}.part", .{secret_local}))) return error.PartLeftBehind;
+
+    // A folder where a file must land fails here, not there: it stops the
+    // transfer, rather than being skipped as the server's refusal.
+    const blocked = try std.fmt.allocPrint(a, "{s}-blocked", .{local});
+    try Dir.cwd().createDirPath(x.io, try std.fmt.allocPrint(a, "{s}/a.txt/inside", .{blocked}));
+    var b: Counter = .{};
+    if (remote.downloadTree(fs, gpa, x.io, base, blocked, dir_entry, b.progress())) |_| return error.LocalFailurePassed else |err| switch (err) {
+        error.ServerDenied, error.NoSuchFile, error.SftpFailure => return err,
+        else => say("     {s}: a local failure stops it: {s}", .{ what, @errorName(err) }),
+    }
+
+    // None of that left the connection out of step.
+    _ = try fs.list(a, base);
+    say("ok   {s}: a partly readable folder, 3 items left out; refusals of what was asked for fail", .{what});
+}
+
+fn deniedTrees(x: Ctx) !void {
+    const gpa = x.gpa;
+    const conn = try connect(x, 2222);
+    defer conn.destroy();
+    gpa.free(try run(gpa, conn, denied_cleanup));
+    gpa.free(try run(gpa, conn, denied_setup));
+    defer if (run(gpa, conn, denied_cleanup)) |o| gpa.free(o) else |_| {};
+    Dir.cwd().deleteTree(x.io, test_dir) catch {};
+    try Dir.cwd().createDirPath(x.io, test_dir);
+    defer Dir.cwd().deleteTree(x.io, test_dir) catch {};
+
+    {
+        const fs: remote.Fs = .{ .sftp = try Sftp.open(gpa, x.io, conn) };
+        defer fs.deinit();
+        const home = try fs.home(gpa);
+        defer gpa.free(home);
+        try deniedFs(x, fs, "sftp", home, error.ServerDenied);
+    }
+    {
+        const fs: remote.Fs = .{ .ftp = try Ftp.connect(gpa, x.io, .{ .host = x.host, .port = 2121, .user = "testuser", .password = x.password }) };
+        defer fs.deinit();
+        const home = try fs.home(gpa);
+        defer gpa.free(home);
+        try deniedFs(x, fs, "ftp", home, error.NoSuchFile);
+    }
+
+    const base = "/home/testuser/e2e-denied";
+    var failure: scp.Failure = .{};
+    var c: Counter = .{};
+    try scp.download(gpa, x.io, conn, base, test_dir ++ "/denied-scp", c.progress(), &failure);
+    try expectPartial(x, test_dir ++ "/denied-scp", &c, "scp");
+    failure = .{};
+    if (scp.download(gpa, x.io, conn, base ++ "/locked dir", test_dir ++ "/denied-scp-locked", .{}, &failure)) |_| return error.DeniedFolderPassed else |err| {
+        if (err != error.ScpRefused) return err;
+    }
+    if (std.mem.indexOf(u8, failure.text(), "Permission denied") == null) {
+        say("scp's failure: \"{s}\"", .{failure.text()});
+        return error.WrongFailure;
+    }
+    say("ok   scp: a partly readable folder, 3 items left out; a refusal of what was asked for fails", .{});
+}
+
+fn fileProtocols(x: Ctx) !void {
+    const gpa = x.gpa;
+    Dir.cwd().deleteTree(x.io, test_dir) catch {};
+    try Dir.cwd().createDirPath(x.io, test_dir);
+    try makeTree(x, test_dir ++ "/src");
+
+    const conn = try connect(x, 2222);
+    defer conn.destroy();
+
+    // SFTP
+    {
+        const s = try Sftp.open(gpa, x.io, conn);
+        const fs: remote.Fs = .{ .sftp = s };
+        defer fs.deinit();
+        const home = try fs.home(gpa);
+        defer gpa.free(home);
+        if (!std.mem.eql(u8, home, "/home/testuser")) return error.WrongHome;
+        try fsChecks(x, fs, "sftp", home);
+
+        // SCP, checked through SFTP's listing and removal.
+        var failure: scp.Failure = .{};
+        var up: Counter = .{};
+        try scp.upload(gpa, x.io, conn, test_dir ++ "/src", "/home/testuser/e2e-scp", up.progress(), &failure);
+        const total = try remote.localSize(gpa, x.io, test_dir ++ "/src", .{});
+        if (up.bytes.load(.monotonic) != total) return error.WrongProgress;
+        var down: Counter = .{};
+        try scp.download(gpa, x.io, conn, "/home/testuser/e2e-scp", test_dir ++ "/back-scp", down.progress(), &failure);
+        if (down.bytes.load(.monotonic) != total) return error.WrongProgress;
+        try expectTreesSame(x, test_dir ++ "/src", test_dir ++ "/back-scp");
+        // A single file, a quote and a space in its name.
+        try scp.upload(gpa, x.io, conn, test_dir ++ "/src/empty.txt", "/home/testuser/e2e-scp/it's here.txt", .{}, &failure);
+        try scp.download(gpa, x.io, conn, "/home/testuser/e2e-scp/it's here.txt", test_dir ++ "/single.txt", .{}, &failure);
+        try expectSame(x, test_dir ++ "/src/empty.txt", test_dir ++ "/single.txt");
+        // The server's refusal comes back in its words.
+        failure = .{};
+        if (scp.download(gpa, x.io, conn, "/no/such/file", test_dir ++ "/nothing", .{}, &failure)) |_| return error.DownloadedNothing else |_| {}
+        if (std.mem.indexOf(u8, failure.text(), "No such file") == null) {
+            say("scp's failure: \"{s}\"", .{failure.text()});
+            return error.WrongFailure;
+        }
+        try remote.removeTree(fs, gpa, "/home/testuser/e2e-scp", .{ .name = "", .is_dir = true }, .{});
+        say("ok   scp: tree up and down, a single file, a refusal in the server's words", .{});
+    }
+
+    // FTP
+    const f = Ftp.connect(gpa, x.io, .{ .host = x.host, .port = 2121, .user = "testuser", .password = x.password }) catch |err| {
+        say("FAIL ftp connect: {s}", .{@errorName(err)});
+        return err;
+    };
+    const fs: remote.Fs = .{ .ftp = f };
+    defer fs.deinit();
+    const home = try fs.home(gpa);
+    defer gpa.free(home);
+    say("     ftp home: {s}, mlsd: {}, unix: {}", .{ home, f.mlsd, f.unix });
+    try fsChecks(x, fs, "ftp", home);
+    if (Ftp.connect(gpa, x.io, .{ .host = x.host, .port = 2121, .user = "testuser", .password = "wrong" })) |bad| {
+        bad.deinit();
+        return error.WrongPasswordAccepted;
+    } else |err| if (err != error.AuthFailed) return err;
+    say("ok   ftp: a wrong password refused", .{});
+    Dir.cwd().deleteTree(x.io, test_dir) catch {};
+    try deniedTrees(x);
+}
