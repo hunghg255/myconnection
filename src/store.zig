@@ -5,7 +5,7 @@
 const std = @import("std");
 const myzig = @import("myzig");
 
-pub const Protocol = enum { ssh, ftp };
+pub const Protocol = enum { ssh, ftp, seaweedfs };
 
 pub const Host = struct {
     id: u64 = 0,

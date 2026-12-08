@@ -21,6 +21,21 @@ start; a server that goes silent; and whole directory trees over SFTP, SCP and
 FTP, with Unicode names, cancels and refusals. Adding `denied` after the password
 runs only the check of a folder this user can read just part of.
 
+A SeaweedFS filer, from a `weed` binary of
+[SeaweedFS's releases](https://github.com/seaweedfs/seaweedfs/releases), with its
+data in a throwaway folder:
+
+```sh
+weed server -ip=127.0.0.1 -ip.bind=127.0.0.1 -dir=/tmp/sw -filer
+zig build e2e -Doptimize=ReleaseSafe -- 127.0.0.1 - seaweed 8888
+```
+
+It runs the same tree checks as SFTP and FTP, then more than a page of the
+filer's listing with `& ? # %` in names, and that the master's port (9333) isn't
+taken for a filer. With a `security.toml` beside `weed` that sets
+`[jwt.filer_signing] key = "…"`, pass that key after the port: requests without
+a token, or with a wrong one, must be refused.
+
 A server that goes silent mid-session takes a second terminal:
 
 ```sh

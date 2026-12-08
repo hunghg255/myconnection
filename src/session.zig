@@ -96,7 +96,7 @@ pub const Session = struct {
             .start_dir = try gpa.dupe(u8, h.start_dir),
             .protocol = h.protocol,
             .password = try gpa.dupe(u8, password),
-            .mode = if (h.protocol == .ftp) .files else .terminal,
+            .mode = if (h.protocol == .ssh) .terminal else .files,
         };
         s.startThread();
         return s;
@@ -209,6 +209,11 @@ pub const Session = struct {
                 const f = try files.ftp.Ftp.connect(s.gpa, s.io, .{ .host = s.host, .port = s.port, .user = s.user, .password = s.password });
                 f.deinit();
             },
+            .seaweedfs => {
+                // Finds out now whether a filer answers there and lets us in.
+                const w = try files.seaweed.Seaweed.connect(s.gpa, s.io, .{ .host = s.host, .port = s.port, .user = s.user, .password = s.password });
+                w.deinit();
+            },
         }
     }
 
@@ -290,6 +295,7 @@ pub const Session = struct {
         const link: Link = switch (s.protocol) {
             .ssh => .{ .ssh = s.conn.? },
             .ftp => .{ .ftp = .{ .host = s.host, .port = s.port, .user = s.user, .password = s.password } },
+            .seaweedfs => .{ .seaweedfs = .{ .host = s.host, .port = s.port, .user = s.user, .password = s.password } },
         };
         if (s.protocol == .ssh) {
             const ch = s.shell.?;

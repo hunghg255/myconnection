@@ -13,7 +13,10 @@ pub const Result = union(enum) {
     saved: struct { id: u64, connect: bool },
 };
 
-const protocol_labels = [_][]const u8{ "SSH", "FTP" };
+const protocol_labels = [_][]const u8{ "SSH", "FTP", "SeaweedFS" };
+/// The usual port of each, in the order of the labels.
+const default_ports = [_][]const u8{ "22", "21", "8888" };
+const seaweedfs = @backingInt(store_mod.Protocol.seaweedfs);
 
 pub const HostForm = struct {
     dialog: ui.OverlayState = .{},
@@ -90,25 +93,34 @@ pub const HostForm = struct {
         if (ui.segmented(c, &protocol_labels, &f.protocol) and before != f.protocol) {
             // The usual port follows, unless the user chose another.
             const was = std.mem.trim(u8, f.port.text(), " ");
-            if (std.mem.eql(u8, was, "22") or std.mem.eql(u8, was, "21") or was.len == 0) f.port.set(if (f.protocol == 1) "21" else "22");
+            var usual = was.len == 0;
+            for (default_ports) |p| usual = usual or std.mem.eql(u8, was, p);
+            if (usual) f.port.set(default_ports[f.protocol]);
+            // A filer has no users of its own; SSH and FTP need one.
+            const user = std.mem.trim(u8, f.user.text(), " ");
+            if (f.protocol == seaweedfs and std.mem.eql(u8, user, "root")) f.user.set("");
+            if (before == seaweedfs and user.len == 0) f.user.set("root");
         }
         if (f.protocol == 1) {
             ui.row(c, .{ .width = .fill, .gap = 6, .align_items = .center });
             ui.icon(c, "exclamationmark.triangle", .{ .size = 12, .color = th.warning });
             ui.text(c, "FTP sends your password and files unencrypted.", .{ .size = 11, .color = th.warning, .wrap = true });
             ui.end(c);
+        } else if (f.protocol == seaweedfs) {
+            ui.text(c, "The filer's HTTP API. Write https:// before the address to use TLS. A token alone is sent as a bearer JWT; a user and password as Basic auth, for a proxy in front. Leave both empty if the filer asks for none.", .{ .size = 11, .color = th.muted, .wrap = true });
         }
 
         ui.row(c, .{ .width = .fill, .gap = 8 });
         ui.column(c, .{ .grow = 1, .width = .fill });
-        const a = field(c, "Host or IP", &f.host, .{ .placeholder = "203.0.113.10" });
+        const a = field(c, if (f.protocol == seaweedfs) "Filer address" else "Host or IP", &f.host, .{ .placeholder = if (f.protocol == seaweedfs) "10.0.0.5 or https://files.example.com" else "203.0.113.10" });
         ui.end(c);
         ui.column(c, .{ .width = .{ .px = 84 } });
         const b = field(c, "Port", &f.port, .{});
         ui.end(c);
         ui.end(c);
-        const e = field(c, "User", &f.user, .{ .placeholder = "root" });
-        const g = field(c, "Password", &f.password, .{ .password = true, .placeholder = if (f.had_password) "Saved (leave empty to keep it)" else "" });
+        const is_filer = f.protocol == seaweedfs;
+        const e = field(c, if (is_filer) "User (optional)" else "User", &f.user, .{ .placeholder = if (is_filer) "" else "root" });
+        const g = field(c, if (is_filer) "Token or password (optional)" else "Password", &f.password, .{ .password = true, .placeholder = if (f.had_password) "Saved (leave empty to keep it)" else "" });
         _ = ui.checkbox(c, "Save the password in the system's credential store", &f.save_password);
         const h = field(c, "Name (optional)", &f.name, .{ .placeholder = "My VPS" });
         ui.row(c, .{ .width = .fill, .gap = 8 });
@@ -116,7 +128,7 @@ pub const HostForm = struct {
         const i = field(c, "Group (optional)", &f.group, .{ .placeholder = "Production" });
         ui.end(c);
         ui.column(c, .{ .grow = 1, .width = .fill });
-        const j = field(c, "Start folder (optional)", &f.start_dir, .{ .placeholder = "/var/www" });
+        const j = field(c, "Start folder (optional)", &f.start_dir, .{ .placeholder = if (is_filer) "/buckets" else "/var/www" });
         ui.end(c);
         ui.end(c);
 
@@ -140,7 +152,7 @@ pub const HostForm = struct {
             f.problem = "Enter the server's address.";
             return .none;
         }
-        if (user.len == 0) {
+        if (user.len == 0 and f.protocol != seaweedfs) {
             f.problem = "Enter the user to log in as.";
             return .none;
         }
@@ -159,7 +171,7 @@ pub const HostForm = struct {
             .host = host_name,
             .port = port,
             .user = user,
-            .protocol = if (f.protocol == 1) .ftp else .ssh,
+            .protocol = @fromBackingInt(@intCast(f.protocol)),
             .start_dir = std.mem.trim(u8, f.start_dir.text(), " "),
         };
         if (store.find(f.editing)) |old| h.last_used_ms = old.last_used_ms;

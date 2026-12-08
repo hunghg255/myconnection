@@ -13,7 +13,7 @@ const wake = @import("wake.zig");
 const Io = std.Io;
 
 pub const Direction = enum { up, down };
-pub const Method = enum { sftp, scp, ftp };
+pub const Method = enum { sftp, scp, ftp, seaweedfs };
 pub const State = enum(u8) { queued, running, done, failed, cancelled };
 
 const workers = 3;

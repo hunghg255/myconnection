@@ -1,9 +1,10 @@
-//! A remote file system over SFTP or FTP, and the recursive operations both
-//! get from it: whole directories uploaded, downloaded and removed.
+//! A remote file system over SFTP, FTP or a SeaweedFS filer, and the recursive
+//! operations all get from it: whole directories uploaded, downloaded and removed.
 const std = @import("std");
 const types = @import("remote_types.zig");
 const Sftp = @import("sftp.zig").Sftp;
 const Ftp = @import("ftp.zig").Ftp;
+const Seaweed = @import("seaweed.zig").Seaweed;
 const Entry = types.Entry;
 const Progress = types.Progress;
 const Io = std.Io;
@@ -12,6 +13,7 @@ const Dir = Io.Dir;
 pub const Fs = union(enum) {
     sftp: *Sftp,
     ftp: *Ftp,
+    seaweed: *Seaweed,
 
     pub fn deinit(fs: Fs) void {
         switch (fs) {
@@ -31,6 +33,7 @@ pub const Fs = union(enum) {
         return switch (fs) {
             .sftp => |s| s.realpath(a, "."),
             .ftp => |f| f.pwd(a),
+            .seaweed => |w| w.home(a),
         };
     }
 
@@ -68,6 +71,7 @@ pub const Fs = union(enum) {
         return switch (fs) {
             .sftp => |s| (try s.stat(path)).is_dir,
             .ftp => |f| f.isDir(path),
+            .seaweed => |w| w.isDir(path),
         };
     }
 
@@ -81,6 +85,7 @@ pub const Fs = union(enum) {
         return switch (fs) {
             .sftp => |s| s.upload(file, path, 0o644, progress),
             .ftp => |f| f.upload(file, path, progress),
+            .seaweed => |w| w.upload(file, path, progress),
         };
     }
 };

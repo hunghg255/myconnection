@@ -24,7 +24,10 @@ const Pending = struct {
 pub const FilesTab = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    is_ftp: bool,
+    /// The link's kind: SSH hosts choose SFTP or SCP.
+    kind: std.meta.Tag(Link),
+    /// A filer reached over HTTPS.
+    secure: bool,
     local: Pane,
     remote: Pane,
     queue: Queue,
@@ -45,7 +48,11 @@ pub const FilesTab = struct {
         t.* = .{
             .gpa = gpa,
             .io = io,
-            .is_ftp = link == .ftp,
+            .kind = link,
+            .secure = switch (link) {
+                .seaweedfs => |w| std.ascii.startsWithIgnoreCase(std.mem.trim(u8, w.host, " "), "https://"),
+                else => true,
+            },
             .local = .init(gpa, .local, lb),
             .remote = .init(gpa, .remote, rb),
             .queue = .init(gpa, io, link),
@@ -75,8 +82,11 @@ pub const FilesTab = struct {
     }
 
     fn methodOf(t: *const FilesTab) transfers.Method {
-        if (t.is_ftp) return .ftp;
-        return if (t.method == 1) .scp else .sftp;
+        return switch (t.kind) {
+            .ftp => .ftp,
+            .seaweedfs => .seaweedfs,
+            .ssh => if (t.method == 1) .scp else .sftp,
+        };
     }
 
     /// Each frame, shown or not.
@@ -159,11 +169,18 @@ pub const FilesTab = struct {
         ui.column(c, .{ .width = .fill, .height = .fill });
         defer ui.end(c);
 
-        if (t.is_ftp) {
+        if (t.kind == .ftp) {
             ui.row(c, .{ .width = .fill, .padding = .xy(10, 6), .gap = 6, .align_items = .center, .background = th.warning.alpha(0.14) });
             ui.icon(c, "exclamationmark.triangle", .{ .size = 12, .color = th.warning });
             ui.text(c, "FTP isn't encrypted: your password and files travel in the clear. Use SFTP where the server has it.", .{ .size = 12 });
             ui.end(c);
+        } else if (t.kind == .seaweedfs) {
+            if (!t.secure) {
+                ui.row(c, .{ .width = .fill, .padding = .xy(10, 6), .gap = 6, .align_items = .center, .background = th.warning.alpha(0.14) });
+                ui.icon(c, "exclamationmark.triangle", .{ .size = 12, .color = th.warning });
+                ui.text(c, "Plain HTTP: files and any token travel in the clear. Reach the filer over HTTPS or a VPN outside a private network.", .{ .size = 12 });
+                ui.end(c);
+            }
         } else {
             ui.row(c, .{ .width = .fill, .padding = .xy(10, 6), .gap = 8, .align_items = .center });
             ui.text(c, "Transfer with", .{ .size = 12, .color = th.muted });

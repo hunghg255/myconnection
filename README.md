@@ -12,6 +12,9 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
 - **File:** hai cột máy tính / server, truyền qua **SFTP**, **SCP** hoặc **FTP**,
   cả file lẫn thư mục, có hàng đợi, tiến độ, tốc độ và nút huỷ. Kéo file từ
   Explorer thả vào cửa sổ để upload.
+- **SeaweedFS:** duyệt và truyền file với filer của SeaweedFS qua HTTP API của
+  nó (cổng 8888), như một host thường: liệt kê, upload, download, đổi tên, xoá
+  cả thư mục.
 
 ## Chạy
 
@@ -37,7 +40,13 @@ lần đó cần có mạng.
 3. Tab **Terminal** là shell, tab **Files** là truyền file. Chọn file (Ctrl/Shift
    để chọn nhiều) rồi bấm **Upload** / **Download**, hoặc nhấp đúp vào file.
 4. Chuột phải vào host hoặc file để có thêm lệnh. `Ctrl+Shift+W` đóng tab.
-5. Nút hình tròn nửa đen nửa trắng cạnh **New Host** (hoặc `Ctrl+,`) mở **Settings**:
+5. **SeaweedFS:** ở **New Host** chọn **SeaweedFS**, nhập địa chỉ filer (thêm
+   `https://` phía trước nếu filer chạy sau HTTPS) và cổng, mặc định 8888. User và
+   password để trống nếu filer không bật xác thực. Nếu filer bật
+   `jwt.filer_signing` thì dán JWT vào ô password và để trống user. Nếu filer
+   nằm sau reverse proxy có Basic auth thì nhập user và password của proxy.
+   Host SeaweedFS mở thẳng tab **Files**, không có terminal.
+6. Nút hình tròn nửa đen nửa trắng cạnh **New Host** (hoặc `Ctrl+,`) mở **Settings**:
    sáng/tối, màu nhấn và bảng màu terminal. Chọn là áp dụng ngay và được lưu lại.
 
 Danh sách host nằm ở `%APPDATA%\myconnection\hosts.json`.
@@ -46,6 +55,9 @@ Danh sách host nằm ở `%APPDATA%\myconnection\hosts.json`.
 
 - **Host key** được ghi nhớ lần đầu, như `known_hosts`. Nếu key đổi, app chặn lại
   và cảnh báo trước khi gửi password; nhấn Enter ở hộp thoại đó sẽ ngắt kết nối.
+- **SeaweedFS qua `http://`** cũng không mã hoá: file và token đi dạng rõ, app có
+  cảnh báo. Ngoài mạng nội bộ nên dùng `https://` hoặc VPN. Xoá một file không
+  còn trên filer được coi là xong, giống `rm -f`.
 - **FTP không mã hoá:** password và file đi dạng rõ, app có cảnh báo. Nên dùng
   SFTP nếu server hỗ trợ.
 - Tải về ghi ra file `.part`, xong mới đổi tên, nên lỗi giữa chừng không làm hỏng
@@ -68,7 +80,7 @@ Danh sách host nằm ở `%APPDATA%\myconnection\hosts.json`.
 | | |
 |---|---|
 | `src/ssh/` | SSH-2 client viết bằng `std.crypto`: key exchange, cipher, channel |
-| `src/sftp.zig`, `scp.zig`, `ftp.zig`, `remote.zig` | Các giao thức file, thao tác đệ quy |
+| `src/sftp.zig`, `scp.zig`, `ftp.zig`, `seaweed.zig`, `remote.zig` | Các giao thức file, thao tác đệ quy |
 | `src/session.zig`, `term_tab.zig`, `files_tab.zig`, `file_pane.zig` | Một kết nối và các tab của nó |
 | `src/browser.zig`, `transfers.zig` | Việc chạy nền của từng cột file, hàng đợi truyền |
 | `src/app.zig`, `host_form.zig`, `store.zig` | Cửa sổ, form host, lưu trữ |

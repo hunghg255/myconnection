@@ -1,5 +1,5 @@
 //! How a session reaches its server's files: an SSH connection's channels, or
-//! FTP logins of their own. Each worker opens its own `Fs` from it.
+//! FTP or SeaweedFS filer logins of their own. Each worker opens its own `Fs` from it.
 const std = @import("std");
 const ssh = @import("ssh");
 const files = @import("files");
@@ -12,15 +12,25 @@ pub const FtpLogin = struct {
     password: []const u8,
 };
 
+/// A filer's address and, when it wants one, its token or password.
+pub const SeaweedLogin = struct {
+    host: []const u8,
+    port: u16,
+    user: []const u8,
+    password: []const u8,
+};
+
 pub const Link = union(enum) {
     ssh: *ssh.Conn,
     ftp: FtpLogin,
+    seaweedfs: SeaweedLogin,
 
     /// A new file system on the link. Any thread.
     pub fn open(l: Link, gpa: std.mem.Allocator, io: std.Io) !remote.Fs {
         return switch (l) {
             .ssh => |c| .{ .sftp = try files.sftp.Sftp.open(gpa, io, c) },
             .ftp => |f| .{ .ftp = try files.ftp.Ftp.connect(gpa, io, .{ .host = f.host, .port = f.port, .user = f.user, .password = f.password }) },
+            .seaweedfs => |w| .{ .seaweed = try files.seaweed.Seaweed.connect(gpa, io, .{ .host = w.host, .port = w.port, .user = w.user, .password = w.password }) },
         };
     }
 };
@@ -29,6 +39,7 @@ pub const Link = union(enum) {
 pub fn markStopping(fs: remote.Fs) void {
     switch (fs) {
         .ftp => |f| f.stopping.store(true, .release),
+        .seaweed => |w| w.stopping.store(true, .release),
         .sftp => {},
     }
 }
@@ -37,7 +48,7 @@ pub fn markStopping(fs: remote.Fs) void {
 /// last refusal, which isn't this failure when the failure is another kind.
 pub fn wordsFor(err: anyerror, words: []const u8) []const u8 {
     return switch (err) {
-        error.NoSuchFile, error.SftpFailure, error.FtpRefused => words,
+        error.NoSuchFile, error.SftpFailure, error.FtpRefused, error.SeaweedRefused, error.ServerDenied, error.AuthFailed => words,
         else => "",
     };
 }
@@ -67,6 +78,9 @@ pub fn describe(err: anyerror) []const u8 {
         error.ScpRefused => "The server's scp refused.",
         error.SftpFailure => "The server refused.",
         error.FtpRefused => "The FTP server refused.",
+        error.SeaweedRefused => "The SeaweedFS filer refused.",
+        error.NotSeaweedFiler => "That address and port don't answer like a SeaweedFS filer. Its HTTP port is usually 8888, not the master's 9333 or S3's 8333.",
+        error.TlsFailed, error.TlsInitializationFailed, error.CertificateBundleLoadFailure => "The secure (HTTPS) connection couldn't be set up. Check the address, or the server's certificate.",
         error.PathAlreadyExists => "That name already exists.",
         error.DirNotEmpty => "The folder isn't empty.",
         error.NoSpaceLeft => "The disk is full.",

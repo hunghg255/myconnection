@@ -71,6 +71,17 @@ pub fn isSafeName(name: []const u8) bool {
     return true;
 }
 
+/// Days since the epoch of a date in the Gregorian calendar.
+pub fn daysFromCivil(year: i64, month: i64, day: i64) i64 {
+    const y = if (month <= 2) year - 1 else year;
+    const era = @divFloor(y, 400);
+    const yoe = y - era * 400;
+    const mp = @mod(month + 9, 12);
+    const doy = @divFloor(153 * mp + 2, 5) + day - 1;
+    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    return era * 146097 + doe - 719468;
+}
+
 /// A word for a POSIX shell: single quotes, which keep everything but
 /// themselves. In `a`.
 pub fn shellQuote(a: std.mem.Allocator, s: []const u8) ![]u8 {

@@ -2,12 +2,14 @@
 //! the throwaway container of tools/testserver; see tools/README.md.
 //!
 //!     zig build e2e -- 127.0.0.1 "test pass!123"
+//!     zig build e2e -- 127.0.0.1 - seaweed 8888 [JWT-SIGNING-KEY]
 const std = @import("std");
 const ssh = @import("ssh");
 const files = @import("files");
 const Conn = ssh.Conn;
 const Sftp = files.sftp.Sftp;
 const Ftp = files.ftp.Ftp;
+const Seaweed = files.seaweed.Seaweed;
 const remote = files.remote;
 const types = files.types;
 const scp = files.scp;
@@ -72,6 +74,10 @@ pub fn main(init: std.process.Init) !void {
     const x: Ctx = .{ .gpa = gpa, .io = io, .host = args[1], .password = args[2] };
     if (args.len > 3 and std.mem.eql(u8, args[3], "stall")) return stall(x);
     if (args.len > 3 and std.mem.eql(u8, args[3], "denied")) return deniedTrees(x);
+    if (args.len > 4 and std.mem.eql(u8, args[3], "seaweed")) {
+        const port = try std.fmt.parseInt(u16, args[4], 10);
+        return seaweedChecks(x, port, if (args.len > 5) args[5] else "");
+    }
 
     // Each server takes one algorithm: connecting proves ours works with it.
     const matrix = [_]struct { port: u16, what: []const u8 }{
@@ -431,7 +437,8 @@ fn fsChecks(x: Ctx, fs: remote.Fs, what: []const u8, home: []const u8) !void {
 
     // A failure reports, rather than passes.
     if (fs.list(a, "/no/such/place")) |_| return error.ListedNothing else |_| {}
-    if (fs.remove("/no/such/file")) |_| return error.RemovedNothing else |_| {}
+    // A filer answers a removal of nothing with success, as `rm -f` would.
+    if (fs != .seaweed) if (fs.remove("/no/such/file")) |_| return error.RemovedNothing else |_| {};
 
     try remote.removeTree(fs, gpa, base, dir_entry, .{});
     if (fs.isDir(base)) |still| {
@@ -634,4 +641,103 @@ fn fileProtocols(x: Ctx) !void {
     say("ok   ftp: a wrong password refused", .{});
     Dir.cwd().deleteTree(x.io, test_dir) catch {};
     try deniedTrees(x);
+}
+
+/// A JWT of the kind a filer with `jwt.filer_signing.key` set checks: HS256,
+/// signed with that key, good for an hour.
+fn filerJwt(x: Ctx, key: []const u8) ![]u8 {
+    const a = x.gpa;
+    const enc = std.base64.url_safe_no_pad.Encoder;
+    const now = std.Io.Timestamp.now(x.io, .real).toSeconds();
+    const header = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
+    const claims = try std.fmt.allocPrint(a, "{{\"exp\":{d}}}", .{now + 3600});
+    defer a.free(claims);
+    var h64: [64]u8 = undefined;
+    var c64: [64]u8 = undefined;
+    const signed = try std.mem.concat(a, u8, &.{ enc.encode(&h64, header), ".", enc.encode(&c64, claims) });
+    defer a.free(signed);
+    var mac: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, signed, key);
+    var m64: [64]u8 = undefined;
+    return std.mem.concat(a, u8, &.{ signed, ".", enc.encode(&m64, &mac) });
+}
+
+/// A SeaweedFS filer: `weed server -filer` or `weed filer`, on `port`. With
+/// `key`, the filer's `jwt.filer_signing.key`: requests without a token are
+/// refused, and ones with a token signed by it let in.
+fn seaweedChecks(x: Ctx, port: u16, key: []const u8) !void {
+    const gpa = x.gpa;
+    Dir.cwd().deleteTree(x.io, test_dir) catch {};
+    try Dir.cwd().createDirPath(x.io, test_dir);
+    defer Dir.cwd().deleteTree(x.io, test_dir) catch {};
+    try makeTree(x, test_dir ++ "/src");
+
+    const token = if (key.len > 0) try filerJwt(x, key) else try gpa.dupe(u8, "");
+    defer gpa.free(token);
+    if (key.len > 0) {
+        if (Seaweed.connect(gpa, x.io, .{ .host = x.host, .port = port })) |bad| {
+            bad.deinit();
+            return error.NoTokenAccepted;
+        } else |err| if (err != error.AuthFailed) return err;
+        if (Seaweed.connect(gpa, x.io, .{ .host = x.host, .port = port, .password = "not.a.token" })) |bad| {
+            bad.deinit();
+            return error.BadTokenAccepted;
+        } else |err| if (err != error.AuthFailed) return err;
+        say("ok   seaweed: no token and a wrong one refused", .{});
+    }
+
+    const w = Seaweed.connect(gpa, x.io, .{ .host = x.host, .port = port, .password = token }) catch |err| {
+        say("FAIL seaweed connect: {s}", .{@errorName(err)});
+        return err;
+    };
+    const fs: remote.Fs = .{ .seaweed = w };
+    defer fs.deinit();
+    const home = try fs.home(gpa);
+    defer gpa.free(home);
+    try fsChecks(x, fs, "seaweed", home);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // More than a page of the filer's listing: every entry, each once.
+    const many = "/e2e-seaweed-many/a b";
+    try fs.mkdir(many);
+    if (!try fs.isDir("/e2e-seaweed-many")) return error.NotADir;
+    const count = 1234;
+    {
+        const one = try Dir.cwd().createFile(x.io, test_dir ++ "/one.txt", .{});
+        defer one.close(x.io);
+        try one.writePositionalAll(x.io, "x", 0);
+        for (0..count) |i| {
+            const p = try std.fmt.allocPrint(a, many ++ "/f{d:0>5}&?#%.txt", .{i});
+            try fs.upload(one, p, .{});
+        }
+    }
+    const listed = try fs.list(a, many);
+    if (listed.len != count) {
+        say("listed {d} of {d}", .{ listed.len, count });
+        return error.WrongListing;
+    }
+    for (listed, 0..) |e, i| {
+        const want = try std.fmt.allocPrint(a, "f{d:0>5}&?#%.txt", .{i});
+        if (!std.mem.eql(u8, e.name, want) or e.size != 1 or e.is_dir or e.mtime == 0) {
+            say("entry {d}: {s} size={d} dir={} mtime={d}", .{ i, e.name, e.size, e.is_dir, e.mtime });
+            return error.WrongListing;
+        }
+    }
+    // A folder with something in it is refused by rmdir, and removed as a tree.
+    if (fs.rmdir(many)) |_| return error.RemovedFullFolder else |_| {}
+    try remote.removeTree(fs, gpa, "/e2e-seaweed-many", .{ .name = "", .is_dir = true }, .{});
+    if (fs.list(a, "/e2e-seaweed-many")) |_| return error.NotRemoved else |err| if (err != error.NoSuchFile) return err;
+    say("ok   seaweed: {d} entries over pages, names with & ? # %, a full folder refused, removed", .{count});
+
+    // Another port of SeaweedFS's isn't taken for a filer.
+    if (Seaweed.connect(gpa, x.io, .{ .host = x.host, .port = 9333 })) |bad| {
+        bad.deinit();
+        return error.MasterTakenForFiler;
+    } else |err| {
+        if (err != error.NotSeaweedFiler and err != error.ConnectionRefused) return err;
+        say("ok   seaweed: the master's port isn't a filer ({s})", .{@errorName(err)});
+    }
 }

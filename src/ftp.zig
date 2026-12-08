@@ -393,18 +393,7 @@ fn parseStamp(s: []const u8) i64 {
     const minute = std.fmt.parseInt(i64, s[10..12], 10) catch return 0;
     const second = std.fmt.parseInt(i64, s[12..14], 10) catch return 0;
     if (month < 1 or month > 12 or day < 1 or day > 31) return 0;
-    return daysFromCivil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second;
-}
-
-/// Days since the epoch of a date in the Gregorian calendar.
-fn daysFromCivil(year: i64, month: i64, day: i64) i64 {
-    const y = if (month <= 2) year - 1 else year;
-    const era = @divFloor(y, 400);
-    const yoe = y - era * 400;
-    const mp = @mod(month + 9, 12);
-    const doy = @divFloor(153 * mp + 2, 5) + day - 1;
-    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
-    return era * 146097 + doe - 719468;
+    return types.daysFromCivil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second;
 }
 
 /// A line of LIST: Unix's `ls -l`, or IIS's DOS format.

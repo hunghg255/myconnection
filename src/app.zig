@@ -89,6 +89,10 @@ pub const App = struct {
                 a.gpa.free(pw);
             }
             a.openWith(h, pw);
+        } else if (h.protocol == .seaweedfs) {
+            // Most filers ask for nothing; one that does says so, and its
+            // tab then asks for a token.
+            a.openWith(h, "");
         } else a.prompt.start(h);
     }
 
@@ -258,10 +262,15 @@ pub const App = struct {
             .radius = 6,
             .background = if (is_active) th.accent.alpha(0.14) else null,
         }, th.surface_hover);
-        ui.icon(c, if (h.protocol == .ftp) "globe" else "terminal", .{ .size = 15, .color = if (open_at != null) th.success else th.muted });
+        ui.icon(c, switch (h.protocol) {
+            .ssh => "terminal",
+            .ftp => "globe",
+            .seaweedfs => "internaldrive",
+        }, .{ .size = 15, .color = if (open_at != null) th.success else th.muted });
         ui.column(c, .{ .width = .fill, .grow = 1, .clip = true, .gap = 1 });
         ui.text(c, h.label(), .{ .size = 13, .weight = .medium });
-        ui.text(c, c.print("{s}@{s}:{d}", .{ h.user, h.host, h.port }), .{ .size = 11, .color = th.muted });
+        const where = if (h.user.len > 0) c.print("{s}@{s}:{d}", .{ h.user, h.host, h.port }) else c.print("{s}:{d}", .{ h.host, h.port });
+        ui.text(c, where, .{ .size = 11, .color = th.muted });
         ui.end(c);
         const edit = ui.button(c, "", .{ .icon = "pencil", .size = 10, .variant = .ghost });
         ui.tooltip(c, edit, "Edit");
