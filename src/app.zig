@@ -11,6 +11,7 @@ const Session = session_mod.Session;
 const form = @import("host_form.zig");
 const wake = @import("wake.zig");
 const settings = @import("settings.zig");
+const format = @import("format.zig");
 const term_tab = @import("term_tab.zig");
 const commands = @import("commands.zig");
 const snippets_mod = @import("snippets.zig");
@@ -256,7 +257,10 @@ pub const App = struct {
         for (a.sessions.items) |s| {
             s.poll();
             if (s.files_tab) |f| f.poll();
-            if (s.term) |t| t.useColors(a.store.prefs.terminal);
+            if (s.term) |t| {
+                t.useColors(a.store.prefs.terminal);
+                if (a.store.prefs.log_sessions and !t.log_decided) a.startLog(s, false);
+            }
             if (s.autoReconnect(c.time, a.store.prefs.auto_reconnect)) |wait| {
                 if (wait == 0) {
                     a.releaseKeySetup(s);
@@ -329,6 +333,9 @@ pub const App = struct {
             .import_putty => a.importPutty(),
             .backup => a.settings.backup.startSave(),
             .find => a.findInTerminal(),
+            .log_start => if (a.activeSession()) |s| a.startLog(s, true),
+            .log_stop => if (a.activeSession()) |s| if (s.term) |t| t.stopLog(),
+            .logs_folder => settings.openLogsFolder(),
             .restore => a.settings.backup.startRestore(),
             .import_mobaxterm => a.importMobaXterm(),
             .snippets => a.snippets.show(),
@@ -662,6 +669,46 @@ pub const App = struct {
         return a.grid and a.sshTabs() >= 2;
     }
 
+    /// Starts writing `s`'s terminal to a file; `tell`: a toast says where.
+    fn startLog(a: *App, s: *Session, tell: bool) void {
+        const t = s.term orelse return;
+        var buf: [1100]u8 = undefined;
+        const dir = settings.logsDir(&buf) orelse {
+            t.log_decided = true;
+            return;
+        };
+        const now = std.Io.Timestamp.now(a.io, .real).toSeconds();
+        var date_buf: [64]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&date_buf);
+        const c_arena = fba.allocator();
+        var hbuf: [600]u8 = undefined;
+        const header = std.fmt.bufPrint(&hbuf, "# {s} ({s}), from {s}\n", .{ s.name, s.address, format.date(c_arena, now) }) catch "";
+        t.startLog(dir, s.name, header) catch |e| {
+            _ = a.toasts.add(.{ .title = "Couldn't start the log", .description = @errorName(e), .kind = .@"error" });
+            return;
+        };
+        if (tell) _ = a.toasts.add(.{ .title = "Logging this terminal", .description = t.logPath() orelse "", .kind = .success });
+    }
+
+    fn logControls(a: *App, c: *ui.Context, s: *Session, t: *term_tab.TermTab) void {
+        const th = c.theme;
+        if (t.logPath()) |path| {
+            ui.row(c, .{ .gap = 4, .align_items = .center });
+            _ = c.leaf(.{ .width = .{ .px = 7 }, .height = .{ .px = 7 }, .radius = 3.5, .background = th.danger }, .none, null);
+            const open = ui.button(c, "Logging", .{ .size = 11, .variant = .ghost });
+            ui.tooltip(c, open, path);
+            if (open.clicked) _ = myzig.shell.openPath(path);
+            const stop = ui.button(c, "", .{ .size = 11, .icon = "stop.circle", .variant = .ghost });
+            ui.tooltip(c, stop, "Stop logging");
+            if (stop.clicked) t.stopLog();
+            ui.end(c);
+        } else {
+            const start = ui.button(c, "", .{ .size = 11, .icon = "doc.text", .variant = .ghost });
+            ui.tooltip(c, start, "Log this terminal to a file");
+            if (start.clicked) a.startLog(s, true);
+        }
+    }
+
     /// The find bar of the terminal in front: the focused grid pane's, or
     /// the active tab's.
     fn findInTerminal(a: *App) void {
@@ -850,6 +897,7 @@ pub const App = struct {
                     }
                     ui.spacer(c);
                     if (s.mode == .terminal) {
+                        if (s.term) |t| a.logControls(c, s, t);
                         if (a.snippets.button(c, &a.store, !s.ended())) |i| a.typeSnippet(i);
                     }
                     if (s.ended()) {

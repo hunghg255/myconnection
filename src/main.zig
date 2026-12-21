@@ -64,4 +64,5 @@ test {
     _ = @import("importers.zig");
     _ = @import("backup.zig");
     _ = @import("term_search.zig");
+    _ = @import("session_log.zig");
 }

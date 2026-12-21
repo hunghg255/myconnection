@@ -36,6 +36,10 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
 - **Tìm trong terminal:** Ctrl+Shift+F mở ô tìm trên terminal đang dùng (cả
   ô trong lưới): tìm trong màn hình và scrollback, không phân biệt hoa thường
   (ASCII). Return đi tới kết quả cũ hơn, Shift+Return mới hơn, Escape đóng.
+- **Log phiên:** nút ghi trên thanh terminal (hoặc palette: *Log This Terminal
+  to a File*) ghi output ra file text trong `~/myconnection-logs`, đã bỏ mã màu
+  / escape, dòng bị vẽ lại (progress bar) giữ bản cuối. Settings → Logs bật
+  ghi tự động cho mọi terminal. File có quyền 0600.
 - **Backup / khôi phục:** Settings → Backup → **Back Up…** ghi host, snippet,
   rule forwarding, host key đã tin và (tuỳ chọn) mật khẩu, secret 2FA vào một
   file `.mycbackup` khoá bằng passphrase (Argon2id + XChaCha20-Poly1305, quyền

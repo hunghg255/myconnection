@@ -9,6 +9,7 @@ const ssh = @import("ssh");
 const wake = @import("wake.zig");
 const settings = @import("settings.zig");
 const threads = @import("threads.zig");
+const session_log = @import("session_log.zig");
 
 /// Typing into one terminal goes to others too: what the leader's writer
 /// sends, it hands to each member as if typed there. The main thread sets
@@ -75,6 +76,11 @@ pub const TermTab = struct {
     /// The settings' terminal colors in use: as `create` set them.
     colors: usize = 0,
     search: @import("term_search.zig").Search = .{},
+    /// Its output written to a file; the reader writes it under `log_lock`.
+    log: ?*session_log.Log = null,
+    log_lock: std.Io.Mutex = .init,
+    /// Logging was started or stopped already: the setting leaves it be.
+    log_decided: bool = false,
 
     /// Opens a channel with a shell. Blocks on the network: not the main thread.
     pub fn openShell(conn: *ssh.Conn) !*ssh.Channel {
@@ -130,6 +136,7 @@ pub const TermTab = struct {
         self.ch.close();
         t.destroy();
         self.search.deinit(self.gpa);
+        if (self.log) |l| l.destroy();
         self.gpa.destroy(self);
     }
 
@@ -142,6 +149,9 @@ pub const TermTab = struct {
             };
             if (n == 0) break;
             self.term.feed(buf[0..n]);
+            self.log_lock.lockUncancelable(self.io);
+            if (self.log) |l| l.write(buf[0..n]);
+            self.log_lock.unlock(self.io);
             wake.post();
         }
         self.ended.store(true, .release);
@@ -202,6 +212,30 @@ pub const TermTab = struct {
             t.qcond.signal(t.io);
             t.qlock.unlock(t.io);
         }
+    }
+
+    /// Writes what comes from now on to a new file in `dir`. Main thread.
+    pub fn startLog(self: *TermTab, dir: []const u8, name: []const u8, header: []const u8) !void {
+        self.log_decided = true;
+        if (self.log != null) return;
+        const l = try session_log.Log.create(self.gpa, self.io, dir, name, header);
+        self.log_lock.lockUncancelable(self.io);
+        self.log = l;
+        self.log_lock.unlock(self.io);
+    }
+
+    pub fn stopLog(self: *TermTab) void {
+        self.log_decided = true;
+        self.log_lock.lockUncancelable(self.io);
+        const l = self.log;
+        self.log = null;
+        self.log_lock.unlock(self.io);
+        if (l) |x| x.destroy();
+    }
+
+    /// The file it logs to. Main thread.
+    pub fn logPath(self: *const TermTab) ?[]const u8 {
+        return if (self.log) |l| l.path else null;
     }
 
     /// Opens its find bar, or moves the keyboard to it.

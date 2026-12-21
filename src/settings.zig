@@ -106,6 +106,18 @@ pub const SettingsView = struct {
             if (ui.checkbox(c, "Reconnect by itself when the connection drops", &prefs.auto_reconnect)) changed = true;
             f.end();
         }
+        {
+            const f = form.field("Logs", .{});
+            if (ui.checkbox(c, "Write each terminal's output to a text file", &prefs.log_sessions)) changed = true;
+            var buf: [1100]u8 = undefined;
+            if (logsDir(&buf)) |dir| {
+                ui.row(c, .{ .gap = 6, .align_items = .center });
+                ui.text(c, dir, .{ .size = 11, .color = c.theme.muted });
+                if (ui.button(c, "Open Folder", .{ .size = 11, .variant = .ghost }).clicked) openLogsFolder();
+                ui.end(c);
+            }
+            f.end();
+        }
         form.end();
         ui.row(c, .{ .width = .fill, .padding = .{ .top = 4 } });
         ui.spacer(c);
@@ -165,4 +177,18 @@ test "the first terminal theme follows the app, the others fix both" {
     try std.testing.expect(follow.dark.isDark());
     const fixed = terminalColors(1);
     try std.testing.expectEqual(fixed.light.background, fixed.dark.background);
+}
+
+/// Where terminals log: a folder in the home folder.
+pub fn logsDir(buf: []u8) ?[]const u8 {
+    const home = @import("keys.zig").home orelse return null;
+    return std.fmt.bufPrint(buf, "{s}{c}{s}", .{ home, std.fs.path.sep, @import("session_log.zig").folder_name }) catch null;
+}
+
+/// Opens the logs folder, made first if there isn't one yet.
+pub fn openLogsFolder() void {
+    var buf: [1100]u8 = undefined;
+    const dir = logsDir(&buf) orelse return;
+    std.Io.Dir.cwd().createDirPath(std.Io.Threaded.global_single_threaded.io(), dir) catch {};
+    _ = myzig.shell.openPath(dir);
 }

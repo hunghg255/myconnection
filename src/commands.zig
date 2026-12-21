@@ -14,6 +14,9 @@ pub const Action = union(enum) {
     backup,
     restore,
     find,
+    log_start,
+    log_stop,
+    logs_folder,
     import_mobaxterm,
     snippets,
     add_tunnel,
@@ -93,6 +96,13 @@ pub fn view(a: *App, c: *ui.Context) ?Action {
         add(al, &items, &actions, .{ .title = c.print("Run {s}", .{sn.name}), .group = "Snippets", .keywords = sn.command, .icon = "chevron.left.forwardslash.chevron.right", .disabled = !can_type }, .{ .snippet = i });
     }
     add(al, &items, &actions, .{ .title = "Manage Snippets…", .group = "Snippets", .keywords = "commands saved", .icon = "list.bullet" }, .snippets);
+    if (s) |cur| if (cur.term) |t| {
+        if (t.logPath() == null)
+            add(al, &items, &actions, .{ .title = "Log This Terminal to a File", .group = "Terminal", .keywords = "record session output save", .icon = "doc.text" }, .log_start)
+        else
+            add(al, &items, &actions, .{ .title = "Stop Logging This Terminal", .group = "Terminal", .keywords = "record session output", .icon = "stop.circle" }, .log_stop);
+    };
+    add(al, &items, &actions, .{ .title = "Open Logs Folder", .group = "Terminal", .keywords = "session logs records", .icon = "folder" }, .logs_folder);
     add(al, &items, &actions, .{ .title = "Find in Terminal", .group = "Terminal", .keywords = "search scrollback grep", .icon = "magnifyingglass", .shortcut = "Ctrl+Shift+F" }, .find);
     add(al, &items, &actions, .{ .title = "Back Up Hosts…", .group = "App", .keywords = "backup export save file passwords", .icon = "internaldrive" }, .backup);
     add(al, &items, &actions, .{ .title = "Restore from a Backup…", .group = "App", .keywords = "backup import restore load file", .icon = "internaldrive" }, .restore);

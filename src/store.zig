@@ -120,6 +120,8 @@ pub const Prefs = struct {
     terminal: usize = 0,
     /// A dropped SSH connection connects again by itself.
     auto_reconnect: bool = true,
+    /// Each terminal's output goes to a text file in the logs folder.
+    log_sessions: bool = false,
 };
 
 /// `Prefs` in the file: as words, so that a value this version doesn't know
@@ -129,6 +131,7 @@ const FilePrefs = struct {
     accent: []const u8 = "blue",
     terminal: []const u8 = "",
     auto_reconnect: bool = true,
+    log_sessions: bool = false,
 };
 
 const File = struct {
@@ -144,6 +147,7 @@ fn prefsFromFile(f: FilePrefs) Prefs {
     if (std.meta.stringToEnum(myzig.Appearance, f.appearance)) |a| p.appearance = a;
     if (std.meta.stringToEnum(Accent, f.accent)) |a| p.accent = a;
     p.auto_reconnect = f.auto_reconnect;
+    p.log_sessions = f.log_sessions;
     for (terminal_themes[1..], 1..) |name, i| {
         if (std.mem.eql(u8, name, f.terminal)) p.terminal = i;
     }
@@ -156,6 +160,7 @@ fn prefsToFile(p: Prefs) FilePrefs {
         .accent = @tagName(p.accent),
         .terminal = if (p.terminal == 0) "" else terminal_themes[p.terminal],
         .auto_reconnect = p.auto_reconnect,
+        .log_sessions = p.log_sessions,
     };
 }
 
@@ -457,7 +462,7 @@ test "settings survive a round trip" {
     const gpa = std.testing.allocator;
     var a: Store = .init(gpa, std.testing.io, null);
     defer a.deinit();
-    a.prefs = .{ .appearance = .dark, .accent = .teal, .terminal = 4, .auto_reconnect = false };
+    a.prefs = .{ .appearance = .dark, .accent = .teal, .terminal = 4, .auto_reconnect = false, .log_sessions = true };
     const json = try a.toJson(gpa);
     defer gpa.free(json);
     var b: Store = .init(gpa, std.testing.io, null);
@@ -467,6 +472,7 @@ test "settings survive a round trip" {
     try std.testing.expectEqual(.teal, b.prefs.accent);
     try std.testing.expectEqual(4, b.prefs.terminal);
     try std.testing.expect(!b.prefs.auto_reconnect);
+    try std.testing.expect(b.prefs.log_sessions);
 }
 
 test "a file from before settings loads, and unknown settings keep the hosts" {
