@@ -249,6 +249,12 @@ pub const App = struct {
             s.poll();
             if (s.files_tab) |f| f.poll();
             if (s.term) |t| t.useColors(a.store.prefs.terminal);
+            if (s.autoReconnect(c.time, a.store.prefs.auto_reconnect)) |wait| {
+                if (wait == 0) {
+                    a.releaseKeySetup(s);
+                    s.retryNow();
+                } else c.frameIn(@floatCast(@min(wait, 1.0)));
+            }
         }
         a.reap();
         tunnels_view.TunnelsView.autoStart(&a.store, a.sessions.items);
@@ -533,8 +539,8 @@ pub const App = struct {
             const it = ui.pressable(c, .{ .direction = .row, .padding = .{ .left = 10, .right = 3 }, .gap = 6, .align_items = .center, .radius = 5, .background = if (is_active) th.background else null, .border = if (is_active) th.border else null }, if (is_active) null else th.surface_hover);
             const color = switch (s.phase) {
                 .connecting => th.warning,
-                .failed => if (s.wants_passphrase) th.warning else th.danger,
-                .ready => if (s.ended()) th.muted else th.success,
+                .failed => if (s.wants_passphrase or s.retry_at != null) th.warning else th.danger,
+                .ready => if (s.retry_at != null) th.warning else if (s.ended()) th.muted else th.success,
             };
             _ = c.leaf(.{ .width = .{ .px = 7 }, .height = .{ .px = 7 }, .radius = 4, .background = color }, .none, null);
             if (a.store.find(s.host_id)) |h| if (settings.labelColor(h.color)) |lc| {
@@ -576,8 +582,20 @@ pub const App = struct {
                         if (a.snippets.button(c, &a.store, !s.ended())) |i| a.typeSnippet(i);
                     }
                     if (s.ended()) {
-                        ui.text(c, "Disconnected", .{ .size = 12, .color = th.muted });
-                        if (ui.button(c, "Reconnect", .{ .size = 11, .variant = .primary, .icon = "arrow.clockwise" }).clicked) s.reconnect(null);
+                        if (s.retry_at) |at| {
+                            ui.text(c, c.print("Connection lost. Reconnecting in {d} s…", .{@as(u32, @intFromFloat(@ceil(@max(0, at - c.time))))}), .{ .size = 12, .color = th.muted });
+                            if (ui.button(c, "Stop", .{ .size = 11 }).clicked) s.stopRetrying();
+                            if (ui.button(c, "Reconnect Now", .{ .size = 11, .variant = .primary, .icon = "arrow.clockwise" }).clicked) {
+                                a.releaseKeySetup(s);
+                                s.reconnect(null);
+                            }
+                        } else {
+                            ui.text(c, if (s.lost()) "Connection lost" else "Disconnected", .{ .size = 12, .color = th.muted });
+                            if (ui.button(c, "Reconnect", .{ .size = 11, .variant = .primary, .icon = "arrow.clockwise" }).clicked) {
+                                a.releaseKeySetup(s);
+                                s.reconnect(null);
+                            }
+                        }
                     } else if (s.title) |t| {
                         ui.text(c, t, .{ .size = 11, .color = th.muted });
                     }
@@ -615,6 +633,9 @@ pub const App = struct {
         defer ui.end(c);
         if (s.wants_passphrase) {
             ui.text(c, c.print("Unlock the key for {s}", .{s.address}), .{ .size = 15, .weight = .semibold });
+        } else if (s.retry_at != null) {
+            ui.icon(c, "arrow.clockwise", .{ .size = 28, .color = th.warning });
+            ui.text(c, c.print("Lost the connection to {s}", .{s.address}), .{ .size = 15, .weight = .semibold });
         } else {
             ui.icon(c, "exclamationmark.triangle", .{ .size = 28, .color = th.danger });
             ui.text(c, c.print("Couldn't connect to {s}", .{s.address}), .{ .size = 15, .weight = .semibold });
@@ -622,6 +643,14 @@ pub const App = struct {
         ui.column(c, .{ .width = .{ .px = 420 }, .align_items = .center });
         ui.text(c, s.failure, .{ .size = 13, .color = th.muted, .wrap = s.failure.len > 60 });
         ui.end(c);
+        if (s.retry_at) |at| {
+            ui.text(c, c.print("Trying again in {d} s (try {d})…", .{ @as(u32, @intFromFloat(@ceil(@max(0, at - c.time)))), s.retries + 1 }), .{ .size = 12, .color = th.muted });
+            ui.row(c, .{ .gap = 8 });
+            if (ui.button(c, "Stop", .{ .size = 12 }).clicked) s.stopRetrying();
+            if (ui.button(c, "Try Now", .{ .size = 12, .variant = .primary, .icon = "arrow.clockwise" }).clicked) s.reconnect(null);
+            ui.end(c);
+            return;
+        }
         if (s.wants_password) {
             const key = s.auth == .key;
             const r = ui.textField(c, &a.retry_password, .{ .password = true, .width = .{ .px = 280 }, .label = if (key) "Passphrase" else "Password", .placeholder = if (key) "The key's passphrase" else "Try another password" });

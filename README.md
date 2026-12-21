@@ -18,6 +18,10 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
   **2FA secret** trong form thì app tự tính mã TOTP và trả lời, không cần mở
   điện thoại; secret nằm trong credential store của hệ thống. Kết hợp được
   key + mã (`AuthenticationMethods publickey,keyboard-interactive`).
+- **Tự kết nối lại:** rớt mạng, server khởi động lại hay sshd bị restart thì tab
+  tự kết nối lại (chờ 1, 2, 4… tối đa 30 giây giữa các lần), có nút **Stop** /
+  **Reconnect Now**. Gõ `exit` thì không tự nối lại; đang có file chưa lưu trong
+  editor cũng không (để không mất bản sửa). Tắt trong Settings → Connection.
 - **Jump host (`ssh -J`):** vào server nằm sau bastion. Chọn bastion (một host
   SSH đã lưu) ở ô **Jump host** trong form; terminal, file, monitor và tunnel
   đều đi qua nó. Import từ `~/.ssh/config` đọc cả `ProxyJump` (một chặng).

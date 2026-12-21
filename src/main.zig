@@ -60,4 +60,5 @@ test {
     _ = @import("keys.zig");
     _ = @import("remote_edit.zig");
     _ = @import("term_tab.zig");
+    _ = @import("session.zig");
 }

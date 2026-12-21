@@ -19,6 +19,8 @@ pub const TermTab = struct {
     writer: ?std.Thread = null,
     /// The shell ended, or the connection did.
     ended: std.atomic.Value(bool) = .init(false),
+    /// It ended because the connection did, not the shell.
+    lost: std.atomic.Value(bool) = .init(false),
     /// The size last told to the server, and one to tell, under `term.qlock`.
     sent_size: [4]u16 = .{ 80, 24, 8, 16 },
     resize: ?[4]u16 = null,
@@ -83,7 +85,10 @@ pub const TermTab = struct {
     fn readLoop(self: *TermTab) void {
         var buf: [32 << 10]u8 = undefined;
         while (true) {
-            const n = self.ch.read(&buf) catch 0;
+            const n = self.ch.read(&buf) catch {
+                self.lost.store(true, .release);
+                break;
+            };
             if (n == 0) break;
             self.term.feed(buf[0..n]);
             wake.post();

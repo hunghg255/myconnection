@@ -174,6 +174,16 @@ pub const Session = struct {
     otp: []u8 = &.{},
     /// Closing it: whatever the thread still asks is answered no.
     abandoned: bool = false,
+    /// What the last connect failed with.
+    last_err: ?anyerror = null,
+    /// Connecting again by itself after the connection dropped: when the
+    /// next try starts (the frame's clock), and how many came before.
+    retry_at: ?f64 = null,
+    retries: u32 = 0,
+    /// This connect is such a try: a network failure schedules the next.
+    retrying: bool = false,
+    /// The user stopped them, until they reconnect themselves.
+    retry_off: bool = false,
 
     term: ?*TermTab = null,
     files_tab: ?*FilesTab = null,
@@ -213,6 +223,7 @@ pub const Session = struct {
 
     fn startThread(s: *Session) void {
         s.phase = .connecting;
+        s.last_err = null;
         s.failure = "";
         s.wants_password = false;
         s.wants_passphrase = false;
@@ -273,9 +284,83 @@ pub const Session = struct {
         s.gpa.destroy(s);
     }
 
-    /// Connects again, with this password when given. Main thread.
+    /// Connects again, with this password when given: the user asked.
+    /// Main thread.
     pub fn reconnect(s: *Session, password: ?[]const u8) void {
         if (s.stillConnecting()) return;
+        s.retries = 0;
+        s.retry_at = null;
+        s.retrying = false;
+        s.retry_off = false;
+        s.restart(password);
+    }
+
+    /// The connection dropped, or a try to get it back failed in a way
+    /// another try may not: either way the user sees why.
+    pub fn lost(s: *Session) bool {
+        if (s.protocol != .ssh) return false;
+        return switch (s.phase) {
+            .ready => if (s.term) |t| t.lost.load(.acquire) else false,
+            .failed => s.retrying and retryable(s.last_err),
+            .connecting => false,
+        };
+    }
+
+    /// Seconds before try `n` (from 0): doubling, up to half a minute.
+    pub fn retryDelay(n: u32) f64 {
+        return @min(30.0, @as(f64, @floatFromInt(@as(u32, 1) << @intCast(@min(n, 5)))));
+    }
+
+    /// Network trouble that may pass, not a refusal.
+    pub fn retryable(err: ?anyerror) bool {
+        const e = err orelse return false;
+        return switch (e) {
+            error.ConnectionRefused, error.UnknownHostName, error.NameServerFailure, error.NoAddressReturned,
+            error.HostLacksNetworkAddresses, error.NetworkDown, error.NetworkUnreachable, error.HostUnreachable,
+            error.Timeout, error.ConnectionTimedOut, error.TimedOut, error.ConnectionClosed, error.ChannelClosed,
+            error.ConnectionResetByPeer, error.Disconnected, error.BrokenPipe, error.JumpRefused => true,
+            else => false,
+        };
+    }
+
+    /// Connects again by itself when the connection dropped: call each
+    /// frame with its clock. The seconds until the next try (0: it's due,
+    /// call `retryNow`), or null when none is coming. Main thread.
+    pub fn autoReconnect(s: *Session, now: f64, enabled: bool) ?f64 {
+        if (s.phase == .ready and !s.ended()) {
+            // Back: the next drop starts over.
+            s.retries = 0;
+            s.retrying = false;
+            s.retry_off = false;
+        }
+        const unsaved = if (s.files_tab) |f| f.unsaved() > 0 else false;
+        if (!enabled or s.retry_off or unsaved or !s.lost()) {
+            s.retry_at = null;
+            return null;
+        }
+        const at = s.retry_at orelse blk: {
+            s.retry_at = now + retryDelay(s.retries);
+            break :blk s.retry_at.?;
+        };
+        return @max(0, at - now);
+    }
+
+    /// Makes the next try now. Main thread.
+    pub fn retryNow(s: *Session) void {
+        if (s.stillConnecting()) return;
+        s.retry_at = null;
+        s.retries +|= 1;
+        s.restart(null);
+        s.retrying = true;
+    }
+
+    /// Stops connecting again by itself. Main thread.
+    pub fn stopRetrying(s: *Session) void {
+        s.retry_off = true;
+        s.retry_at = null;
+    }
+
+    fn restart(s: *Session, password: ?[]const u8) void {
         if (s.conn) |c| c.shutdown();
         if (s.jump_conn) |c| c.shutdown();
         if (s.thread) |t| t.join();
@@ -570,6 +655,7 @@ pub const Session = struct {
 
     fn fail(s: *Session, err: anyerror) void {
         s.phase = .failed;
+        s.last_err = err;
         s.failure = if (s.jump_failed) s.failure_buf[0..s.failure_buf_len] else link_mod.describe(err);
         // A jump host's password isn't asked for here: it's another host's.
         s.wants_password = !s.jump_failed and switch (err) {
@@ -658,3 +744,16 @@ pub const Session = struct {
         return s.name;
     }
 };
+
+test "tries to connect again wait longer each time, and only network trouble is tried again" {
+    try std.testing.expectEqual(1.0, Session.retryDelay(0));
+    try std.testing.expectEqual(2.0, Session.retryDelay(1));
+    try std.testing.expectEqual(16.0, Session.retryDelay(4));
+    try std.testing.expectEqual(30.0, Session.retryDelay(5));
+    try std.testing.expectEqual(30.0, Session.retryDelay(400));
+    try std.testing.expect(Session.retryable(error.ConnectionRefused));
+    try std.testing.expect(Session.retryable(error.NetworkUnreachable));
+    try std.testing.expect(!Session.retryable(error.AuthFailed));
+    try std.testing.expect(!Session.retryable(error.HostKeyRejected));
+    try std.testing.expect(!Session.retryable(null));
+}

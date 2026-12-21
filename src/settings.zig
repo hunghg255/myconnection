@@ -85,6 +85,11 @@ pub const SettingsView = struct {
             terminalPreview(c, prefs.terminal);
             f.end();
         }
+        {
+            const f = form.field("Connection", .{});
+            if (ui.checkbox(c, "Reconnect by itself when the connection drops", &prefs.auto_reconnect)) changed = true;
+            f.end();
+        }
         form.end();
         ui.row(c, .{ .width = .fill, .padding = .{ .top = 4 } });
         ui.spacer(c);

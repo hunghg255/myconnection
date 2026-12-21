@@ -118,6 +118,8 @@ pub const Prefs = struct {
     accent: Accent = .blue,
     /// An index into `terminal_themes`.
     terminal: usize = 0,
+    /// A dropped SSH connection connects again by itself.
+    auto_reconnect: bool = true,
 };
 
 /// `Prefs` in the file: as words, so that a value this version doesn't know
@@ -126,6 +128,7 @@ const FilePrefs = struct {
     appearance: []const u8 = "system",
     accent: []const u8 = "blue",
     terminal: []const u8 = "",
+    auto_reconnect: bool = true,
 };
 
 const File = struct {
@@ -140,6 +143,7 @@ fn prefsFromFile(f: FilePrefs) Prefs {
     var p: Prefs = .{};
     if (std.meta.stringToEnum(myzig.Appearance, f.appearance)) |a| p.appearance = a;
     if (std.meta.stringToEnum(Accent, f.accent)) |a| p.accent = a;
+    p.auto_reconnect = f.auto_reconnect;
     for (terminal_themes[1..], 1..) |name, i| {
         if (std.mem.eql(u8, name, f.terminal)) p.terminal = i;
     }
@@ -151,6 +155,7 @@ fn prefsToFile(p: Prefs) FilePrefs {
         .appearance = @tagName(p.appearance),
         .accent = @tagName(p.accent),
         .terminal = if (p.terminal == 0) "" else terminal_themes[p.terminal],
+        .auto_reconnect = p.auto_reconnect,
     };
 }
 
@@ -452,7 +457,7 @@ test "settings survive a round trip" {
     const gpa = std.testing.allocator;
     var a: Store = .init(gpa, std.testing.io, null);
     defer a.deinit();
-    a.prefs = .{ .appearance = .dark, .accent = .teal, .terminal = 4 };
+    a.prefs = .{ .appearance = .dark, .accent = .teal, .terminal = 4, .auto_reconnect = false };
     const json = try a.toJson(gpa);
     defer gpa.free(json);
     var b: Store = .init(gpa, std.testing.io, null);
@@ -461,6 +466,7 @@ test "settings survive a round trip" {
     try std.testing.expectEqual(.dark, b.prefs.appearance);
     try std.testing.expectEqual(.teal, b.prefs.accent);
     try std.testing.expectEqual(4, b.prefs.terminal);
+    try std.testing.expect(!b.prefs.auto_reconnect);
 }
 
 test "a file from before settings loads, and unknown settings keep the hosts" {
