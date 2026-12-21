@@ -170,7 +170,7 @@ pub const Conn = struct {
         errdefer c.destroy();
         c.writer = try io.concurrent(Transport.writeLoop, .{&c.t});
         c.reader = try io.concurrent(readLoop, .{c});
-        c.watchdog = try std.Thread.spawn(.{ .stack_size = 128 << 10 }, watchdogLoop, .{c});
+        c.watchdog = try std.Thread.spawn(.{ .stack_size = if (@import("builtin").os.tag == .windows) 128 << 10 else 1 << 20 }, watchdogLoop, .{c});
 
         c.state_lock.lockUncancelable(io);
         while (!c.handshake_done and c.failure == null) c.state_cond.waitUncancelable(io, &c.state_lock);

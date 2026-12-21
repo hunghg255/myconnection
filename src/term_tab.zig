@@ -8,6 +8,7 @@ const terminal = @import("terminal");
 const ssh = @import("ssh");
 const wake = @import("wake.zig");
 const settings = @import("settings.zig");
+const threads = @import("threads.zig");
 
 pub const TermTab = struct {
     gpa: std.mem.Allocator,
@@ -47,8 +48,8 @@ pub const TermTab = struct {
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .io = io, .term = term, .ch = ch };
         if (banner.len > 0) term.feed(banner);
-        self.reader = try std.Thread.spawn(.{ .stack_size = 256 << 10 }, readLoop, .{self});
-        self.writer = try std.Thread.spawn(.{ .stack_size = 128 << 10 }, writeLoop, .{self});
+        self.reader = try std.Thread.spawn(.{ .stack_size = threads.stack(256 << 10) }, readLoop, .{self});
+        self.writer = try std.Thread.spawn(.{ .stack_size = threads.stack(128 << 10) }, writeLoop, .{self});
         return self;
     }
 
