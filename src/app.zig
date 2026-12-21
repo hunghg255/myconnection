@@ -12,6 +12,7 @@ const form = @import("host_form.zig");
 const wake = @import("wake.zig");
 const settings = @import("settings.zig");
 const format = @import("format.zig");
+const dashboard = @import("dashboard.zig");
 const term_tab = @import("term_tab.zig");
 const commands = @import("commands.zig");
 const snippets_mod = @import("snippets.zig");
@@ -30,6 +31,8 @@ pub const App = struct {
     settings: settings.SettingsView = .{},
     window: ?*myzig.Window = null,
     sessions: std.ArrayList(*Session) = .empty,
+    /// The servers' dashboard shows in place of a tab.
+    dashboard: bool = false,
     /// Tabs closed while their connect thread was still in the network: freed
     /// once it comes back. Closing a tab never waits on a dead server.
     closing: std.ArrayList(*Session) = .empty,
@@ -115,6 +118,7 @@ pub const App = struct {
     }
 
     fn show(a: *App, i: usize) void {
+        a.dashboard = false;
         a.active = i;
         a.sessions.items[i].want_focus = true;
     }
@@ -288,7 +292,16 @@ pub const App = struct {
             a.emptyView(c);
         } else {
             a.tabStrip(c);
-            if (a.showsGrid()) a.gridView(c) else if (a.sessions.items.len > 0) a.sessionView(c, a.sessions.items[@min(a.active, a.sessions.items.len - 1)]);
+            if (a.dashboard and a.sshTabs() > 0) {
+                switch (dashboard.view(c, a.sessions.items, &a.store)) {
+                    .open => |i| {
+                        a.grid = false;
+                        a.sessions.items[i].mode = .terminal;
+                        a.show(i);
+                    },
+                    .none => {},
+                }
+            } else if (a.showsGrid()) a.gridView(c) else if (a.sessions.items.len > 0) a.sessionView(c, a.sessions.items[@min(a.active, a.sessions.items.len - 1)]);
         }
         ui.end(c);
         ui.end(c);
@@ -333,6 +346,7 @@ pub const App = struct {
             .import_putty => a.importPutty(),
             .backup => a.settings.backup.startSave(),
             .find => a.findInTerminal(),
+            .dashboard => a.toggleDashboard(),
             .log_start => if (a.activeSession()) |s| a.startLog(s, true),
             .log_stop => if (a.activeSession()) |s| if (s.term) |t| t.stopLog(),
             .logs_folder => settings.openLogsFolder(),
@@ -649,11 +663,21 @@ pub const App = struct {
             if (it.clicked and close == null) a.show(i);
         }
         if (close) |i| a.requestClose(i);
-        if (a.sshTabs() >= 2) {
+        if (a.sshTabs() >= 1) {
             ui.spacer(c);
-            const g = ui.button(c, "", .{ .icon = "square.grid.2x2", .size = 11, .variant = if (a.grid) .primary else .ghost });
+            const d = ui.button(c, "", .{ .icon = "gauge.with.dots.needle.33percent", .size = 11, .variant = if (a.dashboard) .primary else .ghost });
+            ui.tooltip(c, d, if (a.dashboard) "Back to the tab" else "All servers at a glance");
+            if (d.clicked) a.toggleDashboard();
+        }
+        if (a.sshTabs() >= 2) {
+            const g = ui.button(c, "", .{ .icon = "square.grid.2x2", .size = 11, .variant = if (a.grid and !a.dashboard) .primary else .ghost });
             ui.tooltip(c, g, if (a.grid) "Show one tab" else "Show the terminals side by side");
-            if (g.clicked) a.toggleGrid();
+            if (g.clicked) {
+                if (a.dashboard) {
+                    a.dashboard = false;
+                    if (!a.grid) a.toggleGrid();
+                } else a.toggleGrid();
+            }
         }
     }
 
@@ -709,9 +733,17 @@ pub const App = struct {
         }
     }
 
+    fn toggleDashboard(a: *App) void {
+        a.dashboard = !a.dashboard;
+        if (!a.dashboard) if (a.activeSession()) |s| {
+            s.want_focus = true;
+        };
+    }
+
     /// The find bar of the terminal in front: the focused grid pane's, or
     /// the active tab's.
     fn findInTerminal(a: *App) void {
+        a.dashboard = false;
         const s = a.activeSession() orelse return;
         const t = s.term orelse return;
         if (!a.showsGrid()) s.mode = .terminal;

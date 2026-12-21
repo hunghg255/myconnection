@@ -14,6 +14,7 @@ pub const Action = union(enum) {
     backup,
     restore,
     find,
+    dashboard,
     log_start,
     log_stop,
     logs_folder,
@@ -102,6 +103,7 @@ pub fn view(a: *App, c: *ui.Context) ?Action {
         else
             add(al, &items, &actions, .{ .title = "Stop Logging This Terminal", .group = "Terminal", .keywords = "record session output", .icon = "stop.circle" }, .log_stop);
     };
+    add(al, &items, &actions, .{ .title = "Servers Dashboard", .group = "Terminal", .keywords = "overview monitor cpu memory disk all servers", .icon = "gauge.with.dots.needle.33percent" }, .dashboard);
     add(al, &items, &actions, .{ .title = "Open Logs Folder", .group = "Terminal", .keywords = "session logs records", .icon = "folder" }, .logs_folder);
     add(al, &items, &actions, .{ .title = "Find in Terminal", .group = "Terminal", .keywords = "search scrollback grep", .icon = "magnifyingglass", .shortcut = "Ctrl+Shift+F" }, .find);
     add(al, &items, &actions, .{ .title = "Back Up Hosts…", .group = "App", .keywords = "backup export save file passwords", .icon = "internaldrive" }, .backup);

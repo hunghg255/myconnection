@@ -114,6 +114,14 @@ pub const MonitorTab = struct {
         wake.post();
     }
 
+    /// Its figures so far, into `out`, and how it's doing.
+    pub fn read(self: *MonitorTab, out: *monitor.Stats) State {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        out.* = self.stats;
+        return self.state;
+    }
+
     /// Fills its parent. Main thread.
     pub fn view(self: *MonitorTab, c: *ui.Context) void {
         self.start();

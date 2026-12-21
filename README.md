@@ -36,6 +36,10 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
 - **Tìm trong terminal:** Ctrl+Shift+F mở ô tìm trên terminal đang dùng (cả
   ô trong lưới): tìm trong màn hình và scrollback, không phân biệt hoa thường
   (ASCII). Return đi tới kết quả cũ hơn, Shift+Return mới hơn, Escape đóng.
+- **Dashboard server:** nút đồng hồ ở cuối dải tab (hoặc palette: *Servers
+  Dashboard*) hiện mọi server SSH đang mở, mỗi server một thẻ: CPU, RAM, disk /,
+  load, uptime, mạng và biểu đồ CPU. Chỉ số ≥ 90% tô đỏ. **Open** về terminal
+  server đó. Đọc `/proc` như tab Monitor (server Linux).
 - **Log phiên:** nút ghi trên thanh terminal (hoặc palette: *Log This Terminal
   to a File*) ghi output ra file text trong `~/myconnection-logs`, đã bỏ mã màu
   / escape, dòng bị vẽ lại (progress bar) giữ bản cuối. Settings → Logs bật
