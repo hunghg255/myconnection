@@ -6,6 +6,9 @@ const Key = ssh.Key;
 /// The user's home folder, for `~/` and ~/.ssh. Set once at start.
 pub var home: ?[]const u8 = null;
 
+/// `SSH_AUTH_SOCK`, where an agent listens. Set once at start.
+pub var auth_sock: ?[]const u8 = null;
+
 /// What `ssh` tries when told no key, in its order.
 pub const usual = [_][]const u8{ "id_ed25519", "id_ecdsa", "id_rsa" };
 

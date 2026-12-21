@@ -125,6 +125,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try keyLogin(x);
+    try agentLogin(x, init.environ_map.get("SSH_AUTH_SOCK"));
     try shell(x);
     try bigOutput(x, 2222, "plain");
     try bigOutput(x, 2331, "server rekeys each 1 MB");
@@ -157,7 +158,7 @@ fn keyLogin(x: Ctx) !void {
     for (authorized) |k| {
         var key = try loadKey(x, k.name, k.pass);
         defer key.wipe();
-        const conn = Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = "", .keys = &.{&key}, .verifier = .{ .func = accept } }) catch |err| {
+        const conn = Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = "", .keys = &.{key.identity()}, .verifier = .{ .func = accept } }) catch |err| {
             say("FAIL key login with {s}: {s}", .{ k.name, @errorName(err) });
             return err;
         };
@@ -167,17 +168,48 @@ fn keyLogin(x: Ctx) !void {
     }
     var stranger = try loadKey(x, "k_ec384", "");
     defer stranger.wipe();
-    if (Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = "", .keys = &.{&stranger}, .verifier = .{ .func = accept } })) |c| {
+    if (Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = "", .keys = &.{stranger.identity()}, .verifier = .{ .func = accept } })) |c| {
         c.destroy();
         return error.StrangerKeyAccepted;
     } else |err| {
         if (err != error.KeyRefused) return err;
         say("ok   a key the server lacks: {s}", .{@errorName(err)});
     }
-    const conn = try Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = x.password, .keys = &.{&stranger}, .verifier = .{ .func = accept } });
+    const conn = try Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = x.password, .keys = &.{stranger.identity()}, .verifier = .{ .func = accept } });
     defer conn.destroy();
     try expectEcho(x, conn);
     say("ok   a refused key, then the password", .{});
+}
+
+/// Login with each key of a running agent, one at a time: the run's
+/// ssh-agent holds k_ed, k_ec and k_rsa, and k_ec384, which the server lacks.
+fn agentLogin(x: Ctx, sock: ?[]const u8) !void {
+    const path = sock orelse {
+        say("skip agent login: SSH_AUTH_SOCK isn't set", .{});
+        return;
+    };
+    const agent = try ssh.agent.Agent.open(x.gpa, x.io, path);
+    defer agent.destroy();
+    var ids: std.ArrayList(ssh.Identity) = .empty;
+    defer ids.deinit(x.gpa);
+    try agent.identities(&ids);
+    var accepted: usize = 0;
+    for (ids.items, agent.keys.items[0..ids.items.len]) |id, k| {
+        if (Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = "", .keys = &.{id}, .verifier = .{ .func = accept } })) |conn| {
+            defer conn.destroy();
+            try expectEcho(x, conn);
+            accepted += 1;
+            say("ok   agent login: {s} ({s})", .{ k.comment, id.algorithms[0] });
+        } else |err| {
+            if (err != error.KeyRefused) return err;
+            say("ok   agent key the server lacks: {s}, {s}", .{ k.comment, @errorName(err) });
+        }
+    }
+    if (accepted == 0) return error.NoAgentKeyAccepted;
+    // All of them at once: the first the server takes wins.
+    const conn = try Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = "", .keys = ids.items, .verifier = .{ .func = accept } });
+    conn.destroy();
+    say("ok   agent login with all {d} keys offered", .{ids.items.len});
 }
 
 /// A terminal: a PTY, a shell, a resize, typed input.

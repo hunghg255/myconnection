@@ -81,9 +81,9 @@ pub const Options = struct {
     port: u16 = 22,
     user: []const u8,
     password: []const u8,
-    /// Keys to try, in order, before the password. With keys, an empty
-    /// password means none.
-    keys: []const *const userkey.Key = &.{},
+    /// Keys to try, in order, before the password: from files or an agent.
+    /// With keys, an empty password means none.
+    keys: []const userkey.Identity = &.{},
     verifier: Verifier,
     /// Seconds between keepalives; 0 for none.
     keepalive: u32 = 30,
@@ -484,7 +484,7 @@ pub const Conn = struct {
 
         if (c.opts.keys.len > 0 and wire.listHas(methods, "publickey")) {
             for (c.opts.keys) |key| {
-                for (key.algorithms()) |algo| {
+                for (key.algorithms) |algo| {
                     if (try c.tryKey(key, algo)) return;
                 }
             }
@@ -501,7 +501,7 @@ pub const Conn = struct {
 
     /// RFC 4252 section 7: signs the session id and the request itself, so
     /// the signature is good for this connection only.
-    fn tryKey(c: *Conn, key: *const userkey.Key, algo: []const u8) !bool {
+    fn tryKey(c: *Conn, key: userkey.Identity, algo: []const u8) !bool {
         var w = wire.Writer.init(c.gpa);
         defer w.deinit();
         try w.string(&c.session_id);
@@ -512,7 +512,7 @@ pub const Conn = struct {
         try w.string("publickey");
         try w.boolean(true);
         try w.string(algo);
-        try w.string(key.publicBlob());
+        try w.string(key.blob);
         const sig = try key.sign(c.gpa, algo, w.bytes());
         defer c.gpa.free(sig);
         try w.string(sig);

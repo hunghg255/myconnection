@@ -221,14 +221,29 @@ pub const Session = struct {
                 s.gpa.free(lib);
                 var loaded: std.ArrayList(*ssh.Key) = .empty;
                 defer keys.free(s.gpa, &loaded);
-                if (s.auth == .key) try keys.load(s.gpa, s.io, s.key_path, s.password, &loaded);
+                var ids: std.ArrayList(ssh.Identity) = .empty;
+                defer ids.deinit(s.gpa);
+                var agent: ?*ssh.agent.Agent = null;
+                defer if (agent) |a| a.destroy();
+                switch (s.auth) {
+                    .password => {},
+                    .key => {
+                        try keys.load(s.gpa, s.io, s.key_path, s.password, &loaded);
+                        for (loaded.items) |k| try ids.append(s.gpa, k.identity());
+                    },
+                    .agent => {
+                        agent = try ssh.agent.Agent.open(s.gpa, s.io, keys.auth_sock);
+                        try agent.?.identities(&ids);
+                        if (ids.items.len == 0) return error.AgentEmpty;
+                    },
+                }
                 out.* = try ssh.Conn.connect(s.gpa, s.io, .{
                     .host = s.host,
                     .port = s.port,
                     .user = s.user,
                     // With a key, the secret is its passphrase.
-                    .password = if (s.auth == .key) "" else s.password,
-                    .keys = loaded.items,
+                    .password = if (s.auth == .password) s.password else "",
+                    .keys = ids.items,
                     .verifier = .{ .ctx = s, .func = verifyHostKey },
                 });
                 shell.* = try TermTab.openShell(out.*.?);

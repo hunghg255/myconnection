@@ -104,7 +104,7 @@ pub const App = struct {
                 a.gpa.free(pw);
             }
             a.openWith(h, pw);
-        } else if (h.protocol == .seaweedfs or (h.protocol == .ssh and h.auth == .key)) {
+        } else if (h.protocol == .seaweedfs or (h.protocol == .ssh and h.auth != .password)) {
             // Most filers ask for nothing; one that does says so, and its
             // tab then asks for a token. Most keys have no passphrase; one
             // that does says so, and the tab asks for it.

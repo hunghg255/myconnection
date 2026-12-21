@@ -10,6 +10,9 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
   bit, file của `ssh-keygen` (có hoặc không passphrase) hoặc file PEM `.pem`.
   Để trống đường dẫn thì app thử `id_ed25519`, `id_ecdsa`, `id_rsa` trong
   `~/.ssh`, như lệnh `ssh`.
+- **SSH agent:** dùng key trong `ssh-agent` (`SSH_AUTH_SOCK`), Pageant hoặc
+  service OpenSSH Authentication Agent của Windows. Private key không rời agent;
+  key phần cứng (`-sk`) và certificate mà agent giữ cũng dùng được.
 - **Terminal SSH:** màu, phím, chuột, cuộn lại, đổi kích thước và chương trình
   toàn màn hình như `vim`, `htop` (dùng libghostty-vt của plugin `terminal`).
   Mỗi host có thể mở nhiều phiên.
@@ -52,10 +55,12 @@ lần đó cần có mạng.
 ## Dùng
 
 1. **New Host**: nhập địa chỉ, port, user, password rồi bấm **Save and Connect**.
-   Đăng nhập bằng key: ở **Log in with** chọn **Key**, chọn file bằng
+   Đăng nhập bằng key: ở **Log in with** chọn **Key file**, chọn file bằng
    **Browse…** (hoặc để trống để dùng key mặc định trong `~/.ssh`). Ô
    **Passphrase** chỉ cần khi key có passphrase; để trống thì lần kết nối đầu app
    sẽ hỏi. Server cần có nửa public (file `.pub`) trong `~/.ssh/authorized_keys`.
+   Chọn **Agent** để dùng các key đang nạp trong SSH agent (`ssh-add`, Pageant);
+   app thử lần lượt từng key, không cần passphrase hay file nào.
 2. Lần đầu vào một server, app hiện fingerprint của host key để bạn xác nhận.
    Từ đó về sau chỉ cần bấm vào host.
 3. Tab **Terminal** là shell, tab **Files** là truyền file. Chọn file (Ctrl/Shift
@@ -106,9 +111,9 @@ Danh sách host nằm ở `%APPDATA%\myconnection\hosts.json`.
 
 ## Chưa có
 
-- SSH agent (Pageant, `ssh-agent`), file PuTTY `.ppk` (chuyển bằng PuTTYgen:
-  Conversions → Export OpenSSH key), file PEM có mã hoá, key FIDO (`-sk`) và
-  certificate.
+- Agent forwarding (`ssh -A`). File PuTTY `.ppk` (chuyển bằng PuTTYgen:
+  Conversions → Export OpenSSH key, hoặc nạp vào Pageant rồi chọn **Agent**),
+  file PEM có mã hoá. Key FIDO (`-sk`) và certificate chỉ dùng được qua agent.
 - FTPS, jump host. Rule forwarding không đọc từ `~/.ssh/config`.
 - Thuật toán cũ dùng SHA-1 (`ssh-rsa`), và host key RSA trên 4096 bit.
 

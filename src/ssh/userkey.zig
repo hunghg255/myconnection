@@ -29,6 +29,21 @@ pub const Error = error{
     OutOfMemory,
 };
 
+/// A key the connection can log in with: its public half, and a way to sign
+/// with it. From a file (`Key.identity`) or an agent (`agent.zig`).
+pub const Identity = struct {
+    blob: []const u8,
+    /// Preferred first.
+    algorithms: []const []const u8,
+    ctx: *const anyopaque,
+    /// The signature blob (`string algorithm, string signature`), in `gpa`.
+    sign_fn: *const fn (ctx: *const anyopaque, gpa: std.mem.Allocator, algorithm: []const u8, data: []const u8) anyerror![]u8,
+
+    pub fn sign(id: Identity, gpa: std.mem.Allocator, algorithm: []const u8, data: []const u8) ![]u8 {
+        return id.sign_fn(id.ctx, gpa, algorithm, data);
+    }
+};
+
 pub const Rsa = struct {
     /// Big-endian, without leading zeros; `n` and `d` in a fixed 512 bytes.
     n: [512]u8 = @splat(0),
@@ -54,6 +69,15 @@ pub const Key = struct {
 
     pub fn publicBlob(k: *const Key) []const u8 {
         return k.public[0..k.public_len];
+    }
+
+    pub fn identity(k: *const Key) Identity {
+        return .{ .blob = k.publicBlob(), .algorithms = k.algorithms(), .ctx = k, .sign_fn = signThunk };
+    }
+
+    fn signThunk(ctx: *const anyopaque, gpa: std.mem.Allocator, algorithm: []const u8, data: []const u8) anyerror![]u8 {
+        const k: *const Key = @ptrCast(@alignCast(ctx));
+        return k.sign(gpa, algorithm, data);
     }
 
     pub fn commentText(k: *const Key) []const u8 {

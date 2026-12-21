@@ -24,6 +24,7 @@ pub fn main(init: std.process.Init) !void {
 
     const home = init.environ_map.get("HOME") orelse init.environ_map.get("USERPROFILE");
     @import("keys.zig").home = home;
+    @import("keys.zig").auth_sock = init.environ_map.get("SSH_AUTH_SOCK");
     const ssh_config = if (home) |h| try std.fs.path.join(gpa, &.{ h, ".ssh", "config" }) else null;
     defer if (ssh_config) |p| gpa.free(p);
 

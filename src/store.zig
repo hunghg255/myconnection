@@ -24,7 +24,7 @@ pub const Host = struct {
     /// Words to find it by, separated by commas.
     tags: []const u8 = "",
     /// SSH only: how it logs in. With a key, the saved secret is the key's
-    /// passphrase.
+    /// passphrase; with an agent there is none.
     auth: Auth = .password,
     /// The private key's file; empty for the usual ones in ~/.ssh.
     key_path: []const u8 = "",
@@ -47,7 +47,8 @@ pub const Snippet = struct {
     command: []const u8 = "",
 };
 
-pub const Auth = enum { password, key };
+/// With `agent`, the keys of a running SSH agent (ssh-agent, Pageant).
+pub const Auth = enum { password, key, agent };
 
 pub const ForwardKind = enum { local, remote, dynamic };
 

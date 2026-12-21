@@ -19,7 +19,7 @@ const protocol_labels = [_][]const u8{ "SSH", "FTP", "SeaweedFS" };
 /// The usual port of each, in the order of the labels.
 const default_ports = [_][]const u8{ "22", "21", "8888" };
 const seaweedfs = @backingInt(store_mod.Protocol.seaweedfs);
-const auth_labels = [_][]const u8{ "Password", "Key" };
+const auth_labels = [_][]const u8{ "Password", "Key file", "Agent" };
 
 pub const HostForm = struct {
     dialog: ui.OverlayState = .{},
@@ -143,6 +143,7 @@ pub const HostForm = struct {
         const is_filer = f.protocol == seaweedfs;
         const e = field(c, if (is_filer) "User (optional)" else "User", &f.user, .{ .placeholder = if (is_filer) "" else "root" });
         const with_key = f.protocol == 0 and f.auth == 1;
+        const with_agent = f.protocol == 0 and f.auth == 2;
         var key_submitted = false;
         if (f.protocol == 0) {
             ui.column(c, .{ .width = .fill, .gap = 3 });
@@ -159,8 +160,13 @@ pub const HostForm = struct {
             ui.end(c);
             ui.text(c, "Ed25519, ECDSA or RSA, as ssh-keygen writes it (or a PEM .pem file). The server needs its .pub half in ~/.ssh/authorized_keys.", .{ .size = 11, .color = th.muted, .wrap = true });
         }
-        const g = field(c, if (is_filer) "Token or password (optional)" else if (with_key) "Passphrase (if the key has one)" else "Password", &f.password, .{ .password = true, .placeholder = if (f.had_password) "Saved (leave empty to keep it)" else "" });
-        _ = ui.checkbox(c, if (with_key) "Save the passphrase in the system's credential store" else "Save the password in the system's credential store", &f.save_password);
+        var g_submitted = false;
+        if (with_agent) {
+            ui.text(c, "The keys of a running SSH agent: ssh-agent (add keys with ssh-add), Pageant, or Windows' OpenSSH Authentication Agent service. The private keys stay in the agent; hardware keys and certificates it holds work too.", .{ .size = 11, .color = th.muted, .wrap = true });
+        } else {
+            g_submitted = field(c, if (is_filer) "Token or password (optional)" else if (with_key) "Passphrase (if the key has one)" else "Password", &f.password, .{ .password = true, .placeholder = if (f.had_password) "Saved (leave empty to keep it)" else "" }).submitted;
+            _ = ui.checkbox(c, if (with_key) "Save the passphrase in the system's credential store" else "Save the password in the system's credential store", &f.save_password);
+        }
         const h = field(c, "Name (optional)", &f.name, .{ .placeholder = "My VPS" });
         ui.row(c, .{ .width = .fill, .gap = 8 });
         ui.column(c, .{ .grow = 1, .width = .fill });
@@ -182,7 +188,7 @@ pub const HostForm = struct {
         const connect = ui.button(c, "Save and Connect", .{ .size = 12, .variant = .primary }).clicked;
         ui.end(c);
 
-        const enter = key_submitted or a.submitted or b.submitted or e.submitted or g.submitted or h.submitted or i.submitted or j.submitted or k.submitted;
+        const enter = key_submitted or a.submitted or b.submitted or e.submitted or g_submitted or h.submitted or i.submitted or j.submitted or k.submitted;
         if (!save and !connect and !enter) return .none;
         return f.commit(gpa, store, connect or enter);
     }
@@ -257,7 +263,7 @@ pub const HostForm = struct {
             .start_dir = std.mem.trim(u8, f.start_dir.text(), " "),
             .tags = std.mem.trim(u8, f.tags.text(), " ,"),
             .color = if (f.color) |x| store_mod.label_colors[x] else "",
-            .auth = if (f.protocol == 0 and f.auth == 1) .key else .password,
+            .auth = if (f.protocol != 0) .password else @enumFromInt(f.auth),
             .key_path = if (f.protocol == 0 and f.auth == 1) std.mem.trim(u8, f.key_path.text(), " ") else "",
         };
         // A saved password isn't the key's passphrase, nor the other way.
@@ -274,7 +280,7 @@ pub const HostForm = struct {
         var buf: [32]u8 = undefined;
         const account = h.secretAccount(&buf);
         _ = gpa;
-        if (!f.save_password or (switched and f.password.text().len == 0)) {
+        if (h.auth == .agent or !f.save_password or (switched and f.password.text().len == 0)) {
             _ = myzig.secrets.delete(store_mod.secret_service, account) catch {};
         } else if (f.password.text().len > 0) {
             myzig.secrets.set(store.gpa, store_mod.secret_service, account, f.password.text()) catch {
