@@ -113,7 +113,19 @@ pub const App = struct {
     }
 
     fn openWith(a: *App, h: Host, password: []const u8) void {
-        const s = Session.create(a.gpa, a.io, a.next_session, h, password) catch |err| {
+        // A jump host is another saved host, with its own saved secret.
+        var jump: ?session_mod.JumpHost = null;
+        var jump_secret: ?[]u8 = null;
+        defer if (jump_secret) |j| {
+            std.crypto.secureZero(u8, j);
+            a.gpa.free(j);
+        };
+        if (h.protocol == .ssh and h.jump_host != 0) if (a.store.find(h.jump_host)) |j| {
+            var buf: [32]u8 = undefined;
+            jump_secret = myzig.secrets.get(a.gpa, store_mod.secret_service, j.secretAccount(&buf)) catch null;
+            jump = .{ .host = j.*, .secret = jump_secret orelse "" };
+        };
+        const s = Session.create(a.gpa, a.io, a.next_session, h, password, jump) catch |err| {
             _ = a.toasts.add(.{ .title = "Couldn't connect", .description = @errorName(err), .kind = .@"error" });
             return;
         };
@@ -357,7 +369,9 @@ pub const App = struct {
         ui.column(c, .{ .width = .fill, .grow = 1, .clip = true, .gap = 1 });
         ui.text(c, h.label(), .{ .size = 13, .weight = .medium });
         const where = if (h.user.len > 0) c.print("{s}@{s}:{d}", .{ h.user, h.host, h.port }) else c.print("{s}:{d}", .{ h.host, h.port });
-        ui.text(c, where, .{ .size = 11, .color = th.muted });
+        const via: ?[]const u8 = if (h.jump_host != 0) if (a.store.find(h.jump_host)) |j| j.label() else null else null;
+        const shown = if (via) |v| c.print("{s} via {s}", .{ where, v }) else where;
+        ui.text(c, shown, .{ .size = 11, .color = th.muted });
         if (h.tags.len > 0) {
             ui.row(c, .{ .gap = 4, .padding = .{ .top = 2 }, .clip = true });
             var it = std.mem.tokenizeAny(u8, h.tags, ",");
@@ -562,9 +576,9 @@ pub const App = struct {
         const changed = prompt.trust.? == .changed;
         const title = if (changed) "The server's key has CHANGED" else "Trust this server?";
         const detail = if (changed)
-            c.print("{s} isn't presenting the key you trusted before. It may have been reinstalled, or someone may be intercepting the connection: your password would go to them. Only continue if you know why it changed.\n\n{s}\n{s}", .{ s.address, prompt.algorithmText(), prompt.fingerprintText() })
+            c.print("{s} isn't presenting the key you trusted before. It may have been reinstalled, or someone may be intercepting the connection: your password would go to them. Only continue if you know why it changed.\n\n{s}\n{s}", .{ prompt.addressText(), prompt.algorithmText(), prompt.fingerprintText() })
         else
-            c.print("This is the first connection to {s}. To be sure it's your server, compare this fingerprint with the one your provider shows.\n\n{s}\n{s}", .{ s.address, prompt.algorithmText(), prompt.fingerprintText() });
+            c.print("This is the first connection to {s}. To be sure it's your server, compare this fingerprint with the one your provider shows.\n\n{s}\n{s}", .{ prompt.addressText(), prompt.algorithmText(), prompt.fingerprintText() });
         // The last button is what Enter presses: for a changed key, the safe one.
         const buttons: []const []const u8 = if (changed) &.{ "Trust the New Key", "Disconnect" } else &.{ "Cancel", "Trust and Connect" };
         const trust_button: usize = if (changed) 0 else 1;

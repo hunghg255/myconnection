@@ -21,7 +21,8 @@ lacks, and the password after it; with `SSH_AUTH_SOCK` set, login with each key
 of that agent (load `src/ssh/testkeys` k_ed, k_ec, k_rsa and k_ec384 with
 `ssh-add`; the last one the server lacks); a shell with a PTY and a resize;
 checksums of large transfers both ways, with rekeys the server and the client
-start; a remote forward that a direct-tcpip channel reaches, and that stops; a server that goes silent; and whole directory trees over SFTP, SCP and
+start; a remote forward that a direct-tcpip channel reaches, and that stops; a jump
+host (2222 to 2311, `jump` after the password runs only that), and its closing; a server that goes silent; and whole directory trees over SFTP, SCP and
 FTP, with Unicode names, cancels and refusals. Adding `denied` after the password
 runs only the check of a folder this user can read just part of.
 

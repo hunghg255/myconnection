@@ -36,6 +36,9 @@ pub const HostForm = struct {
     /// SSH: `store_mod.Auth`'s order.
     auth: usize = 0,
     key_path: ui.TextBuffer = .{},
+    /// SSH: the saved host to go through; 0 for none.
+    jump_host: u64 = 0,
+    jump_select: ui.SelectState = .{},
     start_dir: ui.TextBuffer = .{},
     tags: ui.TextBuffer = .{},
     /// An index into `store_mod.label_colors`; null for none.
@@ -55,6 +58,7 @@ pub const HostForm = struct {
         f.save_password = true;
         f.auth = 0;
         f.key_path.set("");
+        f.jump_host = 0;
         f.start_dir.set("");
         f.tags.set("");
         f.color = null;
@@ -82,6 +86,7 @@ pub const HostForm = struct {
         f.save_password = true;
         f.auth = @backingInt(h.auth);
         f.key_path.set(h.key_path);
+        f.jump_host = h.jump_host;
         f.start_dir.set(h.start_dir);
         f.tags.set(h.tags);
         f.color = null;
@@ -160,6 +165,7 @@ pub const HostForm = struct {
             ui.end(c);
             ui.text(c, "Ed25519, ECDSA or RSA, as ssh-keygen writes it (or a PEM .pem file). The server needs its .pub half in ~/.ssh/authorized_keys.", .{ .size = 11, .color = th.muted, .wrap = true });
         }
+        if (f.protocol == 0) f.jumpRow(c, store);
         var g_submitted = false;
         if (with_agent) {
             ui.text(c, "The keys of a running SSH agent: ssh-agent (add keys with ssh-add), Pageant, or Windows' OpenSSH Authentication Agent service. The private keys stay in the agent; hardware keys and certificates it holds work too.", .{ .size = 11, .color = th.muted, .wrap = true });
@@ -191,6 +197,30 @@ pub const HostForm = struct {
         const enter = key_submitted or a.submitted or b.submitted or e.submitted or g_submitted or h.submitted or i.submitted or j.submitted or k.submitted;
         if (!save and !connect and !enter) return .none;
         return f.commit(gpa, store, connect or enter);
+    }
+
+    /// The saved SSH hosts this one can go through: not itself, nor one that
+    /// goes through another (one hop).
+    fn jumpRow(f: *HostForm, c: *ui.Context, store: *Store) void {
+        var names: [65][]const u8 = undefined;
+        var ids: [65]u64 = undefined;
+        names[0] = "None: connect directly";
+        ids[0] = 0;
+        var n: usize = 1;
+        var chosen: usize = 0;
+        for (store.hosts.items) |h| {
+            if (n == names.len) break;
+            if (h.protocol != .ssh or h.id == f.editing or h.jump_host != 0) continue;
+            names[n] = c.print("{s} ({s}@{s}:{d})", .{ h.label(), h.user, h.host, h.port });
+            ids[n] = h.id;
+            if (h.id == f.jump_host) chosen = n;
+            n += 1;
+        }
+        ui.column(c, .{ .width = .fill, .gap = 3 });
+        defer ui.end(c);
+        ui.text(c, "Jump host (optional)", .{ .size = 11, .color = c.theme.muted });
+        if (ui.select(c, &chosen, names[0..n], &f.jump_select, .{ .width = .fill, .size = 13, .label = "Jump host" }).changed) f.jump_host = ids[chosen];
+        if (n == 1) ui.text(c, "Save the bastion as an SSH host first; then choose it here to reach this server through it (ssh -J).", .{ .size = 11, .color = c.theme.muted, .wrap = true });
     }
 
     /// The system's file panel, in ~/.ssh, for the key file.
@@ -264,6 +294,7 @@ pub const HostForm = struct {
             .tags = std.mem.trim(u8, f.tags.text(), " ,"),
             .color = if (f.color) |x| store_mod.label_colors[x] else "",
             .auth = if (f.protocol != 0) .password else @enumFromInt(f.auth),
+            .jump_host = if (f.protocol == 0) f.jump_host else 0,
             .key_path = if (f.protocol == 0 and f.auth == 1) std.mem.trim(u8, f.key_path.text(), " ") else "",
         };
         // A saved password isn't the key's passphrase, nor the other way.

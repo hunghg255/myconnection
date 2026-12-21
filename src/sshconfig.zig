@@ -3,7 +3,8 @@
 //! (`*`, `?`, `!`) and `Match` blocks describe many hosts, not one, so they
 //! become none; `Host *` gives the others its User and Port when they have
 //! none. A host's first IdentityFile makes it log in with that key.
-//! Include and ProxyJump are not read.
+//! A ProxyJump of one hop becomes the host's jump host. Include is not
+//! read.
 const std = @import("std");
 const Store = @import("store.zig").Store;
 
@@ -14,6 +15,8 @@ pub const Entry = struct {
     port: u16 = 22,
     /// IdentityFile, as written (`~/` and all).
     key: []const u8 = "",
+    /// ProxyJump: an alias, or `[user@]host[:port]`; empty for none.
+    jump: []const u8 = "",
 };
 
 const Block = struct {
@@ -22,6 +25,7 @@ const Block = struct {
     user: ?[]const u8 = null,
     port: ?u16 = null,
     key: ?[]const u8 = null,
+    jump: ?[]const u8 = null,
     /// `Host *`, or another all-pattern line: defaults, not hosts.
     defaults: bool = false,
     skip: bool = false,
@@ -75,6 +79,8 @@ pub fn parse(a: std.mem.Allocator, text: []const u8) ![]Entry {
                 if (b.port == null) b.port = std.fmt.parseInt(u16, kv.value, 10) catch null;
             } else if (std.ascii.eqlIgnoreCase(kv.key, "IdentityFile")) {
                 if (b.key == null) b.key = kv.value;
+            } else if (std.ascii.eqlIgnoreCase(kv.key, "ProxyJump")) {
+                if (b.jump == null) b.jump = kv.value;
             }
         }
     }
@@ -96,10 +102,34 @@ pub fn parse(a: std.mem.Allocator, text: []const u8) ![]Entry {
             const host = b.hostname orelse alias;
             // %h and the like stand for the alias.
             const real = if (std.mem.indexOfScalar(u8, host, '%') != null) alias else host;
-            try out.append(a, .{ .alias = alias, .host = real, .user = b.user orelse default_user, .port = b.port orelse default_port, .key = b.key orelse default_key });
+            try out.append(a, .{ .alias = alias, .host = real, .user = b.user orelse default_user, .port = b.port orelse default_port, .key = b.key orelse default_key, .jump = jumpOf(b.jump orelse "") });
         }
     }
     return out.items;
+}
+
+/// One hop, or none: `none`, and chains of several, which this can't make.
+fn jumpOf(v: []const u8) []const u8 {
+    if (std.ascii.eqlIgnoreCase(v, "none") or std.mem.indexOfScalar(u8, v, ',') != null) return "";
+    return v;
+}
+
+/// `[user@]host[:port]` of a ProxyJump.
+fn splitJump(v: []const u8) struct { user: []const u8, host: []const u8, port: u16 } {
+    var rest = v;
+    var user: []const u8 = "";
+    if (std.mem.lastIndexOfScalar(u8, rest, '@')) |at| {
+        user = rest[0..at];
+        rest = rest[at + 1 ..];
+    }
+    var port: u16 = 22;
+    if (std.mem.lastIndexOfScalar(u8, rest, ':')) |colon| if (std.mem.indexOfScalar(u8, rest, ']') == null or colon > std.mem.indexOfScalar(u8, rest, ']').?) {
+        if (std.fmt.parseInt(u16, rest[colon + 1 ..], 10)) |p| {
+            port = p;
+            rest = rest[0..colon];
+        } else |_| {}
+    };
+    return .{ .user = user, .host = std.mem.trim(u8, rest, "[]"), .port = port };
 }
 
 /// Adds the hosts of the file at `path` that `store` doesn't have yet (same
@@ -112,10 +142,78 @@ pub fn importFile(a: std.mem.Allocator, io: std.Io, path: []const u8, store: *St
     for (entries) |e| {
         const user = if (e.user.len > 0) e.user else "root";
         if (store.hasHost(e.host, e.port, user)) continue;
-        _ = store.put(.{ .name = if (std.mem.eql(u8, e.alias, e.host)) "" else e.alias, .group = "SSH config", .host = e.host, .port = e.port, .user = user, .auth = if (e.key.len > 0) .key else .password, .key_path = e.key }) catch continue;
+        var jump_id: u64 = 0;
+        if (e.jump.len > 0) jump_id = jumpHost(entries, e.jump, store) catch 0;
+        _ = store.put(.{ .name = if (std.mem.eql(u8, e.alias, e.host)) "" else e.alias, .group = "SSH config", .host = e.host, .port = e.port, .user = user, .auth = if (e.key.len > 0) .key else .password, .key_path = e.key, .jump_host = jump_id }) catch continue;
         added += 1;
     }
     return .{ .found = entries.len, .added = added };
+}
+
+/// The saved host a ProxyJump names: an alias of the file (imported now if
+/// it isn't yet), or an address, saved when no host has it.
+fn jumpHost(entries: []const Entry, value: []const u8, store: *Store) !u64 {
+    for (entries) |o| if (std.mem.eql(u8, o.alias, value)) {
+        const user = if (o.user.len > 0) o.user else "root";
+        if (find(store, o.host, o.port, user)) |id| return id;
+        return store.put(.{ .name = if (std.mem.eql(u8, o.alias, o.host)) "" else o.alias, .group = "SSH config", .host = o.host, .port = o.port, .user = user, .auth = if (o.key.len > 0) .key else .password, .key_path = o.key });
+    };
+    const j = splitJump(value);
+    const user = if (j.user.len > 0) j.user else "root";
+    if (find(store, j.host, j.port, user)) |id| return id;
+    return store.put(.{ .group = "SSH config", .host = j.host, .port = j.port, .user = user });
+}
+
+fn find(store: *Store, host: []const u8, port: u16, user: []const u8) ?u64 {
+    for (store.hosts.items) |h| {
+        if (h.port == port and std.ascii.eqlIgnoreCase(h.host, host) and std.mem.eql(u8, h.user, user)) return h.id;
+    }
+    return null;
+}
+
+test "a ProxyJump's parts" {
+    const a = splitJump("admin@bastion.example.com:2200");
+    try std.testing.expectEqualStrings("admin", a.user);
+    try std.testing.expectEqualStrings("bastion.example.com", a.host);
+    try std.testing.expectEqual(2200, a.port);
+    const b = splitJump("bastion");
+    try std.testing.expectEqualStrings("", b.user);
+    try std.testing.expectEqual(22, b.port);
+    try std.testing.expectEqualStrings("", jumpOf("a,b"));
+    try std.testing.expectEqualStrings("", jumpOf("none"));
+}
+
+test "a host behind a jump host from the same file" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = "Host inner\n  HostName 10.0.0.9\n  ProxyJump bastion\nHost bastion\n  HostName 203.0.113.1\n  User ops\nHost other\n  ProxyJump me@198.51.100.7:2222\n" });
+    var buf: [1024]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const path = try std.fs.path.join(gpa, &.{ buf[0..n], "config" });
+    defer gpa.free(path);
+    var store: Store = .init(gpa, io, null);
+    defer store.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    _ = try importFile(arena.allocator(), io, path, &store);
+    // bastion, inner, other and other's jump host: the bastion once.
+    try std.testing.expectEqual(4, store.hosts.items.len);
+    var inner_jump: u64 = 0;
+    var bastion: u64 = 0;
+    var other_jump: u64 = 0;
+    for (store.hosts.items) |h| {
+        if (std.mem.eql(u8, h.host, "10.0.0.9")) inner_jump = h.jump_host;
+        if (std.mem.eql(u8, h.host, "203.0.113.1")) bastion = h.id;
+        if (std.mem.eql(u8, h.host, "other")) other_jump = h.jump_host;
+    }
+    try std.testing.expect(bastion != 0);
+    try std.testing.expectEqual(bastion, inner_jump);
+    const j = store.find(other_jump).?;
+    try std.testing.expectEqualStrings("198.51.100.7", j.host);
+    try std.testing.expectEqualStrings("me", j.user);
+    try std.testing.expectEqual(2222, j.port);
 }
 
 test "importing twice adds each host once" {

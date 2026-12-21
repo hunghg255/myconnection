@@ -13,6 +13,9 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
 - **SSH agent:** dùng key trong `ssh-agent` (`SSH_AUTH_SOCK`), Pageant hoặc
   service OpenSSH Authentication Agent của Windows. Private key không rời agent;
   key phần cứng (`-sk`) và certificate mà agent giữ cũng dùng được.
+- **Jump host (`ssh -J`):** vào server nằm sau bastion. Chọn bastion (một host
+  SSH đã lưu) ở ô **Jump host** trong form; terminal, file, monitor và tunnel
+  đều đi qua nó. Import từ `~/.ssh/config` đọc cả `ProxyJump` (một chặng).
 - **Terminal SSH:** màu, phím, chuột, cuộn lại, đổi kích thước và chương trình
   toàn màn hình như `vim`, `htop` (dùng libghostty-vt của plugin `terminal`).
   Mỗi host có thể mở nhiều phiên.
@@ -83,7 +86,8 @@ lần đó cần có mạng.
    kèm Enter vào shell.
 10. **Import from SSH Config** (ở màn hình trống hoặc trong palette) thêm các host
    chưa có từ `~/.ssh/config` vào nhóm "SSH config". Host có `IdentityFile`
-   đăng nhập bằng key đó; các host khác hỏi password ở lần kết nối đầu. Form host có thêm **Tags** và **Label color**.
+   đăng nhập bằng key đó, host có `ProxyJump` đi qua jump host đó; các host
+   khác hỏi password ở lần kết nối đầu. Form host có thêm **Tags** và **Label color**.
 11. Nút hình tròn nửa đen nửa trắng cạnh **New Host** (hoặc `Ctrl+,`) mở **Settings**:
    sáng/tối, màu nhấn và bảng màu terminal. Chọn là áp dụng ngay và được lưu lại.
 
@@ -114,7 +118,7 @@ Danh sách host nằm ở `%APPDATA%\myconnection\hosts.json`.
 - Agent forwarding (`ssh -A`). File PuTTY `.ppk` (chuyển bằng PuTTYgen:
   Conversions → Export OpenSSH key, hoặc nạp vào Pageant rồi chọn **Agent**),
   file PEM có mã hoá. Key FIDO (`-sk`) và certificate chỉ dùng được qua agent.
-- FTPS, jump host. Rule forwarding không đọc từ `~/.ssh/config`.
+- FTPS. Jump host nhiều chặng (`ProxyJump a,b`) và `ProxyCommand`. Rule forwarding không đọc từ `~/.ssh/config`.
 - Thuật toán cũ dùng SHA-1 (`ssh-rsa`), và host key RSA trên 4096 bit.
 
 ## Cấu trúc

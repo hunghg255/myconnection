@@ -29,6 +29,9 @@ pub const KeyPrompt = struct {
     algorithm_len: usize = 0,
     fingerprint: [64]u8 = undefined,
     fingerprint_len: usize = 0,
+    /// Whose key: `host:port`, the session's or its jump host's.
+    address: [300]u8 = undefined,
+    address_len: usize = 0,
     /// Worked out on the main thread, with the store.
     trust: ?store_mod.Trust = null,
 
@@ -38,6 +41,43 @@ pub const KeyPrompt = struct {
 
     pub fn fingerprintText(p: *const KeyPrompt) []const u8 {
         return p.fingerprint[0..p.fingerprint_len];
+    }
+
+    pub fn addressText(p: *const KeyPrompt) []const u8 {
+        return p.address[0..p.address_len];
+    }
+};
+
+/// A jump host to go through (`ssh -J`): a saved SSH host and its secret.
+pub const JumpHost = struct { host: Host, secret: []const u8 };
+
+/// What logging in to one SSH server takes; the strings are the session's.
+const Login = struct {
+    name: []u8,
+    address: []u8,
+    host: []u8,
+    port: u16,
+    user: []u8,
+    password: []u8,
+    auth: store_mod.Auth,
+    key_path: []u8,
+
+    fn init(gpa: std.mem.Allocator, h: Host, secret: []const u8) !Login {
+        return .{
+            .name = try gpa.dupe(u8, h.label()),
+            .address = try std.fmt.allocPrint(gpa, "{s}:{d}", .{ h.host, h.port }),
+            .host = try gpa.dupe(u8, h.host),
+            .port = h.port,
+            .user = try gpa.dupe(u8, h.user),
+            .password = try gpa.dupe(u8, secret),
+            .auth = h.auth,
+            .key_path = try gpa.dupe(u8, h.key_path),
+        };
+    }
+
+    fn deinit(l: *Login, gpa: std.mem.Allocator) void {
+        std.crypto.secureZero(u8, l.password);
+        for ([_][]u8{ l.name, l.address, l.host, l.user, l.password, l.key_path }) |b| gpa.free(b);
     }
 };
 
@@ -58,6 +98,17 @@ pub const Session = struct {
     password: []u8,
     auth: store_mod.Auth,
     key_path: []u8,
+    /// The jump host it goes through, if any.
+    jump: ?Login = null,
+    /// The jump host's connection, which `conn` runs over.
+    jump_conn: ?*ssh.Conn = null,
+    /// The jump host was what failed: `failure_buf` says so.
+    jump_failed: bool = false,
+    failure_buf: [400]u8 = undefined,
+    failure_buf_len: usize = 0,
+    /// Whose host key the connect thread checks: `address`, or the jump
+    /// host's. The thread's.
+    checking: []const u8 = "",
 
     phase: Phase = .connecting,
     mode: Mode = .terminal,
@@ -93,7 +144,7 @@ pub const Session = struct {
     /// The rules that start with the host were looked at, this connection.
     tunnels_started: bool = false,
 
-    pub fn create(gpa: std.mem.Allocator, io: Io, id: u64, h: Host, password: []const u8) !*Session {
+    pub fn create(gpa: std.mem.Allocator, io: Io, id: u64, h: Host, password: []const u8, jump: ?JumpHost) !*Session {
         const s = try gpa.create(Session);
         errdefer gpa.destroy(s);
         s.* = .{
@@ -113,6 +164,9 @@ pub const Session = struct {
             .key_path = try gpa.dupe(u8, h.key_path),
             .mode = if (h.protocol == .ssh) .terminal else .files,
         };
+        if (jump) |j| if (h.protocol == .ssh) {
+            s.jump = try Login.init(gpa, j.host, j.secret);
+        };
         s.startThread();
         return s;
     }
@@ -122,6 +176,7 @@ pub const Session = struct {
         s.failure = "";
         s.wants_password = false;
         s.wants_passphrase = false;
+        s.jump_failed = false;
         s.thread_done = false;
         s.thread_err = null;
         s.answer = null;
@@ -153,6 +208,7 @@ pub const Session = struct {
         s.abandon();
         // First the connection, so nothing below waits on the network.
         if (s.conn) |c| c.shutdown();
+        if (s.jump_conn) |c| c.shutdown();
         if (s.thread) |t| t.join();
         if (s.term) |t| t.destroy();
         if (s.shell) |ch| ch.close();
@@ -161,6 +217,8 @@ pub const Session = struct {
         s.stopTunnels();
         s.tunnels.deinit(s.gpa);
         if (s.conn) |c| c.destroy();
+        if (s.jump_conn) |c| c.destroy();
+        if (s.jump) |*j| j.deinit(s.gpa);
         std.crypto.secureZero(u8, s.password);
         s.gpa.free(s.password);
         s.gpa.free(s.name);
@@ -177,6 +235,7 @@ pub const Session = struct {
     pub fn reconnect(s: *Session, password: ?[]const u8) void {
         if (s.stillConnecting()) return;
         if (s.conn) |c| c.shutdown();
+        if (s.jump_conn) |c| c.shutdown();
         if (s.thread) |t| t.join();
         s.thread = null;
         if (s.term) |t| t.destroy();
@@ -191,6 +250,8 @@ pub const Session = struct {
         s.tunnels_started = false;
         if (s.conn) |c| c.destroy();
         s.conn = null;
+        if (s.jump_conn) |c| c.destroy();
+        s.jump_conn = null;
         if (password) |pw| {
             const copy = s.gpa.dupe(u8, pw) catch return;
             std.crypto.secureZero(u8, s.password);
@@ -202,50 +263,35 @@ pub const Session = struct {
 
     fn connectLoop(s: *Session) void {
         var conn: ?*ssh.Conn = null;
+        var jump_conn: ?*ssh.Conn = null;
         var shell: ?*ssh.Channel = null;
-        const result = s.connectOnce(&conn, &shell);
+        const result = s.connectOnce(&conn, &jump_conn, &shell);
         s.lock.lockUncancelable(s.io);
         s.thread_done = true;
         s.conn = conn;
+        s.jump_conn = jump_conn;
         s.shell = shell;
         if (result) |_| {} else |err| s.thread_err = err;
         s.lock.unlock(s.io);
         wake.post();
     }
 
-    fn connectOnce(s: *Session, out: *?*ssh.Conn, shell: *?*ssh.Channel) !void {
+    fn connectOnce(s: *Session, out: *?*ssh.Conn, jump_out: *?*ssh.Conn, shell: *?*ssh.Channel) !void {
         switch (s.protocol) {
             .ssh => {
                 // The terminal's emulator, downloaded once on first use.
                 const lib = try terminal.download.fetch(s.gpa, s.io, "libghostty-vt");
                 s.gpa.free(lib);
-                var loaded: std.ArrayList(*ssh.Key) = .empty;
-                defer keys.free(s.gpa, &loaded);
-                var ids: std.ArrayList(ssh.Identity) = .empty;
-                defer ids.deinit(s.gpa);
-                var agent: ?*ssh.agent.Agent = null;
-                defer if (agent) |a| a.destroy();
-                switch (s.auth) {
-                    .password => {},
-                    .key => {
-                        try keys.load(s.gpa, s.io, s.key_path, s.password, &loaded);
-                        for (loaded.items) |k| try ids.append(s.gpa, k.identity());
-                    },
-                    .agent => {
-                        agent = try ssh.agent.Agent.open(s.gpa, s.io, keys.auth_sock);
-                        try agent.?.identities(&ids);
-                        if (ids.items.len == 0) return error.AgentEmpty;
-                    },
+                var via: ?*ssh.Channel = null;
+                if (s.jump) |*j| {
+                    jump_out.* = s.login(j, null) catch |err| return s.jumpFailed(err);
+                    via = jump_out.*.?.openDirect(s.host, s.port, "127.0.0.1", 0) catch |err| return s.jumpFailed(switch (err) {
+                        error.ChannelOpenFailed => error.JumpRefused,
+                        else => err,
+                    });
                 }
-                out.* = try ssh.Conn.connect(s.gpa, s.io, .{
-                    .host = s.host,
-                    .port = s.port,
-                    .user = s.user,
-                    // With a key, the secret is its passphrase.
-                    .password = if (s.auth == .password) s.password else "",
-                    .keys = ids.items,
-                    .verifier = .{ .ctx = s, .func = verifyHostKey },
-                });
+                var target: Login = .{ .name = s.name, .address = s.address, .host = s.host, .port = s.port, .user = s.user, .password = s.password, .auth = s.auth, .key_path = s.key_path };
+                out.* = try s.login(&target, via);
                 shell.* = try TermTab.openShell(out.*.?);
             },
             .ftp => {
@@ -261,6 +307,58 @@ pub const Session = struct {
         }
     }
 
+    /// Logs in to `l`'s server, directly or over `via`, which it then owns.
+    fn login(s: *Session, l: *const Login, via: ?*ssh.Channel) !*ssh.Conn {
+        var loaded: std.ArrayList(*ssh.Key) = .empty;
+        defer keys.free(s.gpa, &loaded);
+        var ids: std.ArrayList(ssh.Identity) = .empty;
+        defer ids.deinit(s.gpa);
+        var agent: ?*ssh.agent.Agent = null;
+        defer if (agent) |a| a.destroy();
+        s.identities(l, &loaded, &ids, &agent) catch |err| {
+            if (via) |ch| ch.close();
+            return err;
+        };
+        s.checking = l.address;
+        const opts: ssh.Options = .{
+            .host = l.host,
+            .port = l.port,
+            .user = l.user,
+            // With a key, the secret is its passphrase.
+            .password = if (l.auth == .password) l.password else "",
+            .keys = ids.items,
+            .verifier = .{ .ctx = s, .func = verifyHostKey },
+        };
+        if (via) |ch| return ssh.Conn.connectVia(s.gpa, s.io, ch, opts);
+        return ssh.Conn.connect(s.gpa, s.io, opts);
+    }
+
+    fn identities(s: *Session, l: *const Login, loaded: *std.ArrayList(*ssh.Key), ids: *std.ArrayList(ssh.Identity), agent: *?*ssh.agent.Agent) !void {
+        switch (l.auth) {
+            .password => {},
+            .key => {
+                try keys.load(s.gpa, s.io, l.key_path, l.password, loaded);
+                for (loaded.items) |k| try ids.append(s.gpa, k.identity());
+            },
+            .agent => {
+                agent.* = try ssh.agent.Agent.open(s.gpa, s.io, keys.auth_sock);
+                try agent.*.?.identities(ids);
+                if (ids.items.len == 0) return error.AgentEmpty;
+            },
+        }
+    }
+
+    /// The jump host failed with `err`: said as such.
+    fn jumpFailed(s: *Session, err: anyerror) anyerror {
+        const j = &s.jump.?;
+        const text = std.fmt.bufPrint(&s.failure_buf, "Jump host {s} ({s}): {s}", .{ j.name, j.address, link_mod.describe(err) }) catch "The jump host failed.";
+        s.lock.lockUncancelable(s.io);
+        s.jump_failed = true;
+        s.failure_buf_len = text.len;
+        s.lock.unlock(s.io);
+        return err;
+    }
+
     /// On the connection's reading task: waits for the main thread, which
     /// knows the store and can ask the user.
     fn verifyHostKey(ctx: ?*anyopaque, info: ssh.HostKeyInfo) bool {
@@ -270,6 +368,8 @@ pub const Session = struct {
         @memcpy(p.algorithm[0..p.algorithm_len], info.algorithm[0..p.algorithm_len]);
         p.fingerprint_len = @min(info.fingerprint.len, p.fingerprint.len);
         @memcpy(p.fingerprint[0..p.fingerprint_len], info.fingerprint[0..p.fingerprint_len]);
+        p.address_len = @min(s.checking.len, p.address.len);
+        @memcpy(p.address[0..p.address_len], s.checking[0..p.address_len]);
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         s.prompt = p;
@@ -286,7 +386,7 @@ pub const Session = struct {
         defer s.lock.unlock(s.io);
         const p = s.prompt orelse return;
         if (accept) {
-            store.remember(s.address, p.algorithmText(), p.fingerprintText()) catch {};
+            store.remember(p.addressText(), p.algorithmText(), p.fingerprintText()) catch {};
             store.save();
         }
         s.answer = accept;
@@ -300,7 +400,7 @@ pub const Session = struct {
         defer s.lock.unlock(s.io);
         if (s.prompt == null or s.answer != null) return null;
         const p = &s.prompt.?;
-        if (p.trust == null) p.trust = store.trust(s.address, p.algorithmText(), p.fingerprintText());
+        if (p.trust == null) p.trust = store.trust(p.addressText(), p.algorithmText(), p.fingerprintText());
         if (p.trust.? == .trusted) {
             s.answer = true;
             s.cond.broadcast(s.io);
@@ -331,12 +431,13 @@ pub const Session = struct {
 
     fn fail(s: *Session, err: anyerror) void {
         s.phase = .failed;
-        s.failure = link_mod.describe(err);
-        s.wants_password = switch (err) {
+        s.failure = if (s.jump_failed) s.failure_buf[0..s.failure_buf_len] else link_mod.describe(err);
+        // A jump host's password isn't asked for here: it's another host's.
+        s.wants_password = !s.jump_failed and switch (err) {
             error.AuthFailed, error.KeyEncrypted, error.WrongPassphrase => true,
             else => false,
         };
-        s.wants_passphrase = err == error.KeyEncrypted;
+        s.wants_passphrase = !s.jump_failed and err == error.KeyEncrypted;
     }
 
     fn begin(s: *Session) !void {

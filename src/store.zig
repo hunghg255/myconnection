@@ -28,6 +28,9 @@ pub const Host = struct {
     auth: Auth = .password,
     /// The private key's file; empty for the usual ones in ~/.ssh.
     key_path: []const u8 = "",
+    /// SSH only: the id of the saved host to go through (`ssh -J`); 0 for
+    /// none.
+    jump_host: u64 = 0,
 
     pub fn label(h: Host) []const u8 {
         return if (h.name.len > 0) h.name else h.host;
@@ -348,6 +351,10 @@ pub const Store = struct {
             _ = myzig.secrets.delete(secret_service, h.secretAccount(&buf)) catch {};
             s.freeHost(h);
             _ = s.hosts.orderedRemove(i);
+            // Hosts that went through it now connect directly.
+            for (s.hosts.items) |*o| if (o.jump_host == id) {
+                o.jump_host = 0;
+            };
             // Its forwarding rules go with it.
             var j: usize = 0;
             while (j < s.forwards.items.len) {

@@ -73,6 +73,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const x: Ctx = .{ .gpa = gpa, .io = io, .host = args[1], .password = args[2] };
     if (args.len > 3 and std.mem.eql(u8, args[3], "stall")) return stall(x);
+    if (args.len > 3 and std.mem.eql(u8, args[3], "jump")) return jumpHost(x);
     if (args.len > 3 and std.mem.eql(u8, args[3], "denied")) return deniedTrees(x);
     if (args.len > 4 and std.mem.eql(u8, args[3], "seaweed")) {
         const port = try std.fmt.parseInt(u16, args[4], 10);
@@ -132,6 +133,7 @@ pub fn main(init: std.process.Init) !void {
     try clientRekey(x);
     try idleClose(x);
     try forwarding(x);
+    try jumpHost(x);
     try stalledHandshake(x);
     try fileProtocols(x);
     say("ALL PASSED", .{});
@@ -210,6 +212,34 @@ fn agentLogin(x: Ctx, sock: ?[]const u8) !void {
     const conn = try Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = "", .keys = ids.items, .verifier = .{ .func = accept } });
     conn.destroy();
     say("ok   agent login with all {d} keys offered", .{ids.items.len});
+}
+
+/// `ssh -J`: a second connection through the first's direct-tcpip channel,
+/// with a large transfer through both, and the jump host closing under it.
+fn jumpHost(x: Ctx) !void {
+    const jump = try connect(x, 2222);
+    defer jump.destroy();
+    const ch = try jump.openDirect("127.0.0.1", 2311, "127.0.0.1", 0);
+    const inner = Conn.connectVia(x.gpa, x.io, ch, .{ .host = "127.0.0.1", .port = 2311, .user = "testuser", .password = x.password, .verifier = .{ .func = accept } }) catch |err| {
+        say("FAIL jump host: {s}", .{@errorName(err)});
+        return err;
+    };
+    try expectEcho(x, inner);
+    const out = try run(x.gpa, inner, "head -c 8000000 /dev/urandom");
+    defer x.gpa.free(out);
+    if (out.len != 8000000) return error.JumpTransferBroken;
+    inner.destroy();
+    say("ok   jump host: through 2222 to 2311, a shell and 8 MB", .{});
+
+    // A jump host that goes away takes the inner connection with it.
+    const ch2 = try jump.openDirect("127.0.0.1", 2311, "127.0.0.1", 0);
+    const inner2 = try Conn.connectVia(x.gpa, x.io, ch2, .{ .host = "127.0.0.1", .port = 2311, .user = "testuser", .password = x.password, .verifier = .{ .func = accept } });
+    defer inner2.destroy();
+    jump.shutdown();
+    var waited: usize = 0;
+    while (inner2.alive() and waited < 50) : (waited += 1) try x.io.sleep(.fromMilliseconds(100), .awake);
+    if (inner2.alive()) return error.InnerOutlivedJump;
+    say("ok   jump host closed: the inner connection ended too", .{});
 }
 
 /// A terminal: a PTY, a shell, a resize, typed input.

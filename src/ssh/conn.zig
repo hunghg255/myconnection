@@ -114,6 +114,50 @@ pub const Negotiated = struct {
     mac: cipher.Mac = .none,
 };
 
+/// A channel as the transport's byte stream.
+const ChannelPipe = struct {
+    ch: *Channel,
+    reader: Io.Reader = undefined,
+    writer: Io.Writer = undefined,
+    rbuf: [32 << 10]u8 = undefined,
+    wbuf: [32 << 10]u8 = undefined,
+
+    const reader_vtable: Io.Reader.VTable = .{ .stream = stream };
+    const writer_vtable: Io.Writer.VTable = .{ .drain = drain };
+
+    /// In place: the reader and writer point into it.
+    fn init(p: *ChannelPipe) void {
+        p.reader = .{ .vtable = &reader_vtable, .buffer = &p.rbuf, .seek = 0, .end = 0 };
+        p.writer = .{ .vtable = &writer_vtable, .buffer = &p.wbuf, .end = 0 };
+    }
+
+    fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const p: *ChannelPipe = @alignCast(@fieldParentPtr("reader", r));
+        const dest = limit.slice(try w.writableSliceGreedy(1));
+        const n = p.ch.read(dest) catch return error.ReadFailed;
+        if (n == 0) return error.EndOfStream;
+        w.advance(n);
+        return n;
+    }
+
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const p: *ChannelPipe = @alignCast(@fieldParentPtr("writer", w));
+        p.ch.write(w.buffered()) catch return error.WriteFailed;
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            p.ch.write(d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            p.ch.write(last) catch return error.WriteFailed;
+            n += last.len;
+        }
+        return n;
+    }
+};
+
 pub const Conn = struct {
     gpa: std.mem.Allocator,
     io: Io,
@@ -165,15 +209,39 @@ pub const Conn = struct {
     in_handshake: bool = true,
     waiting_user: bool = false,
     handshake_start_ms: i64 = 0,
+    /// The jump host's channel this runs over, if any.
+    via: ?ChannelPipe = null,
 
     /// Connects and authenticates, or fails. `opts`' strings need only last
     /// the call.
     pub fn connect(gpa: std.mem.Allocator, io: Io, opts: Options) !*Conn {
         const name = try net.HostName.init(opts.host);
         const stream = try name.connect(io, opts.port, .{ .mode = .stream });
-        const c = try gpa.create(Conn);
+        const c = gpa.create(Conn) catch |err| {
+            stream.close(io);
+            return err;
+        };
         c.* = .{ .gpa = gpa, .io = io, .t = undefined, .opts = opts };
         c.t.init(gpa, io, stream);
+        return c.handshakeAndAuth();
+    }
+
+    /// Connects through `via`, a jump host's direct-tcpip channel to the
+    /// server (`ssh -J`), which it then owns: closed with this connection,
+    /// or now if this fails.
+    pub fn connectVia(gpa: std.mem.Allocator, io: Io, via: *Channel, opts: Options) !*Conn {
+        const c = gpa.create(Conn) catch |err| {
+            via.close();
+            return err;
+        };
+        c.* = .{ .gpa = gpa, .io = io, .t = undefined, .opts = opts, .via = .{ .ch = via } };
+        c.via.?.init();
+        c.t.initOver(gpa, io, &c.via.?.reader, &c.via.?.writer);
+        return c.handshakeAndAuth();
+    }
+
+    fn handshakeAndAuth(c: *Conn) !*Conn {
+        const io = c.io;
         c.handshake_start_ms = c.nowMs();
         c.last_recv_ms = c.handshake_start_ms;
         errdefer c.destroy();
@@ -225,7 +293,8 @@ pub const Conn = struct {
         } else {
             c.stopTasks();
         }
-        c.t.stream.close(c.io);
+        if (c.t.stream) |s| s.close(c.io);
+        if (c.via) |*v| v.ch.close();
         c.t.deinit();
         if (c.client_init) |b| c.gpa.free(b);
         if (c.server_init) |b| c.gpa.free(b);
@@ -242,6 +311,8 @@ pub const Conn = struct {
     /// Cancels the two tasks and waits for them. Whatever they're blocked on
     /// in the socket returns; from then on they're gone.
     fn stopTasks(c: *Conn) void {
+        // A channel's reads wait uncancelably: they end when it stops.
+        if (c.via) |*v| v.ch.shutdownRead();
         if (c.reader) |*f| f.cancel(c.io);
         if (c.writer) |*f| f.cancel(c.io);
         c.reader = null;

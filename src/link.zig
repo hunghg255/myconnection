@@ -57,6 +57,7 @@ pub fn wordsFor(err: anyerror, words: []const u8) []const u8 {
 pub fn describe(err: anyerror) []const u8 {
     return switch (err) {
         error.AuthFailed => "The server refused this user name and password.",
+        error.JumpRefused => "The jump host wouldn't open a connection to the server: it can't reach it, or its sshd has AllowTcpForwarding off.",
         error.KeyEncrypted => "The key is protected by a passphrase.",
         error.WrongPassphrase => "That passphrase doesn't unlock the key.",
         error.KeyRefused => "The server didn't accept the key for this user. Its public half (the .pub file) must be in ~/.ssh/authorized_keys on the server.",

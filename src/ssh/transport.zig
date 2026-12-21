@@ -1,4 +1,5 @@
-//! SSH's binary packets over a TCP stream (RFC 4253 section 6). One task
+//! SSH's binary packets over a TCP stream, or another connection's channel
+//! for a jump host (RFC 4253 section 6). One task
 //! reads the socket and another writes it; senders only seal packets into a
 //! queue, so no lock is ever held across the network: a peer that stopped
 //! answering can't stall anyone but those two tasks, which can be cancelled.
@@ -19,7 +20,11 @@ pub const Error = error{ BadPacket, BadMac, ConnectionClosed, OutOfMemory };
 pub const Transport = struct {
     gpa: std.mem.Allocator,
     io: Io,
-    stream: net.Stream,
+    /// The TCP connection; none over a channel.
+    stream: ?net.Stream,
+    /// What packets are read from and written to.
+    in: *Io.Reader = undefined,
+    out_w: *Io.Writer = undefined,
     sock_rbuf: [32 << 10]u8 = undefined,
     sock_wbuf: [32 << 10]u8 = undefined,
     sock_reader: net.Stream.Reader = undefined,
@@ -55,6 +60,13 @@ pub const Transport = struct {
         t.* = .{ .gpa = gpa, .io = io, .stream = stream };
         t.sock_reader = stream.reader(io, &t.sock_rbuf);
         t.sock_writer = stream.writer(io, &t.sock_wbuf);
+        t.in = &t.sock_reader.interface;
+        t.out_w = &t.sock_writer.interface;
+    }
+
+    /// Starts on a reader and a writer that outlive it, in place.
+    pub fn initOver(t: *Transport, gpa: std.mem.Allocator, io: Io, in: *Io.Reader, out_w: *Io.Writer) void {
+        t.* = .{ .gpa = gpa, .io = io, .stream = null, .in = in, .out_w = out_w };
     }
 
     pub fn deinit(t: *Transport) void {
@@ -78,7 +90,7 @@ pub const Transport = struct {
     pub fn writeLoop(t: *Transport) void {
         var chunk: std.ArrayList(u8) = .empty;
         defer chunk.deinit(t.gpa);
-        const w = &t.sock_writer.interface;
+        const w = t.out_w;
         while (true) {
             t.send_lock.lockUncancelable(t.io);
             while (t.out.items.len == 0 and !t.dead) t.out_cond.waitUncancelable(t.io, &t.send_lock);
@@ -106,7 +118,7 @@ pub const Transport = struct {
     /// The server's version line, without its line ending. Servers may send
     /// other lines first (RFC 4253 section 4.2). In `out`.
     pub fn readVersion(t: *Transport, out: []u8) ![]const u8 {
-        const r = &t.sock_reader.interface;
+        const r = t.in;
         var lines: usize = 0;
         while (lines < 1024) : (lines += 1) {
             var n: usize = 0;
@@ -151,7 +163,7 @@ pub const Transport = struct {
     }
 
     fn readAll(t: *Transport, out: []u8) Error!void {
-        t.sock_reader.interface.readSliceAll(out) catch return error.ConnectionClosed;
+        t.in.readSliceAll(out) catch return error.ConnectionClosed;
     }
 
     /// Sends a packet of the key exchange (or the transport's own, like
