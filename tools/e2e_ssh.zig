@@ -129,6 +129,7 @@ pub fn main(init: std.process.Init) !void {
     try bigOutput(x, 2331, "server rekeys each 1 MB");
     try clientRekey(x);
     try idleClose(x);
+    try forwarding(x);
     try stalledHandshake(x);
     try fileProtocols(x);
     say("ALL PASSED", .{});
@@ -226,6 +227,36 @@ fn clientRekey(x: Ctx) !void {
     }
     if (conn.kexes < 5) return error.NoRekeyHappened;
     say("ok   16 MB up, checksum matches, {d} key exchange(s) we started", .{conn.kexes});
+}
+
+/// Port forwarding, within one connection: the server listens for us (a
+/// remote forward on a port it chooses), and a direct-tcpip channel to that
+/// port comes back to us as a forwarded-tcpip channel. Bytes cross both
+/// ways, and stopping the forward closes the server's port.
+fn forwarding(x: Ctx) !void {
+    const conn = try connect(x, 2222);
+    defer conn.destroy();
+    const port = try conn.listenRemote("localhost", 0);
+    if (port == 0) return error.NoPortChosen;
+    const out = try conn.openDirect("127.0.0.1", port, "127.0.0.1", 0);
+    defer out.close();
+    const in = conn.acceptRemote(port) orelse return error.NoForwardedChannel;
+    defer in.close();
+    try out.write("ping");
+    var buf: [4]u8 = undefined;
+    try in.readAll(&buf);
+    if (!std.mem.eql(u8, &buf, "ping")) return error.WrongBytes;
+    try in.write("pong");
+    try out.readAll(&buf);
+    if (!std.mem.eql(u8, &buf, "pong")) return error.WrongBytes;
+    conn.unlistenRemote("localhost", port);
+    if (conn.acceptRemote(port) != null) return error.ForwardStillOpen;
+    // The server's port is closed now: a channel to it is refused.
+    if (conn.openDirect("127.0.0.1", port, "127.0.0.1", 0)) |ch| {
+        ch.close();
+        return error.ForwardStillOpen;
+    } else |_| {}
+    say("ok   forwarding: remote port {d}, direct-tcpip to it came back, both ways; stopped", .{port});
 }
 
 /// Closing an idle connection doesn't wait on the blocked read.

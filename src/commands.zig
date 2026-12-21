@@ -11,6 +11,7 @@ pub const Action = union(enum) {
     settings,
     import_ssh_config,
     snippets,
+    add_tunnel,
     close_tab,
     reconnect,
     mode: Mode,
@@ -41,6 +42,8 @@ pub fn view(a: *App, c: *ui.Context) ?Action {
         add(al, &items, &actions, .{ .title = "Show Terminal", .group = "Tab", .icon = "terminal", .disabled = cur.mode == .terminal }, .{ .mode = .terminal });
         add(al, &items, &actions, .{ .title = "Show Files", .group = "Tab", .keywords = "sftp upload download", .icon = "folder", .disabled = cur.mode == .files }, .{ .mode = .files });
         add(al, &items, &actions, .{ .title = "Show Monitor", .group = "Tab", .keywords = "cpu memory disk network resources stats", .icon = "waveform.path.ecg", .disabled = cur.mode == .monitor }, .{ .mode = .monitor });
+        add(al, &items, &actions, .{ .title = "Show Tunnels", .group = "Tab", .keywords = "port forwarding forward socks proxy -L -R -D", .icon = "arrow.triangle.branch", .disabled = cur.mode == .tunnels }, .{ .mode = .tunnels });
+        add(al, &items, &actions, .{ .title = "Add Tunnel…", .group = "Tab", .keywords = "port forwarding forward socks proxy local remote dynamic", .icon = "plus" }, .add_tunnel);
     };
     if (s) |cur| {
         if (cur.phase == .failed or cur.ended()) add(al, &items, &actions, .{ .title = "Reconnect", .group = "Tab", .icon = "arrow.clockwise" }, .reconnect);

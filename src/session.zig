@@ -15,11 +15,12 @@ const Link = link_mod.Link;
 const TermTab = @import("term_tab.zig").TermTab;
 const FilesTab = @import("files_tab.zig").FilesTab;
 const MonitorTab = @import("monitor_tab.zig").MonitorTab;
+const Tunnel = @import("tunnel.zig").Tunnel;
 const wake = @import("wake.zig");
 const Io = std.Io;
 
 pub const Phase = enum { connecting, ready, failed };
-pub const Mode = enum { terminal, files, monitor };
+pub const Mode = enum { terminal, files, monitor, tunnels };
 
 /// A host key waiting for the user's word.
 pub const KeyPrompt = struct {
@@ -81,6 +82,10 @@ pub const Session = struct {
     term: ?*TermTab = null,
     files_tab: ?*FilesTab = null,
     monitor: ?*MonitorTab = null,
+    /// Port forwards running on this connection, one per rule at most.
+    tunnels: std.ArrayList(*Tunnel) = .empty,
+    /// The rules that start with the host were looked at, this connection.
+    tunnels_started: bool = false,
 
     pub fn create(gpa: std.mem.Allocator, io: Io, id: u64, h: Host, password: []const u8) !*Session {
         const s = try gpa.create(Session);
@@ -144,6 +149,8 @@ pub const Session = struct {
         if (s.shell) |ch| ch.close();
         if (s.files_tab) |f| f.destroy();
         if (s.monitor) |m| m.destroy();
+        s.stopTunnels();
+        s.tunnels.deinit(s.gpa);
         if (s.conn) |c| c.destroy();
         std.crypto.secureZero(u8, s.password);
         s.gpa.free(s.password);
@@ -170,6 +177,8 @@ pub const Session = struct {
         s.files_tab = null;
         if (s.monitor) |m| m.destroy();
         s.monitor = null;
+        s.stopTunnels();
+        s.tunnels_started = false;
         if (s.conn) |c| c.destroy();
         s.conn = null;
         if (password) |pw| {
@@ -311,6 +320,58 @@ pub const Session = struct {
         s.files_tab = try FilesTab.create(s.gpa, s.io, link, s.start_dir);
         s.phase = .ready;
         s.want_focus = true;
+    }
+
+    fn stopTunnels(s: *Session) void {
+        for (s.tunnels.items) |t| t.destroy();
+        s.tunnels.clearRetainingCapacity();
+    }
+
+    /// The forward of rule `id` on this connection, running or not.
+    pub fn tunnel(s: *Session, id: u64) ?*Tunnel {
+        for (s.tunnels.items) |t| if (t.rule_id == id) return t;
+        return null;
+    }
+
+    /// Starts `rule` here, unless it runs already. Main thread.
+    pub fn startTunnel(s: *Session, rule: store_mod.Forward) !void {
+        const conn = s.conn orelse return error.NotConnected;
+        if (s.phase != .ready or s.protocol != .ssh) return error.NotConnected;
+        for (s.tunnels.items, 0..) |t, i| if (t.rule_id == rule.id) {
+            const st = t.snapshot().status;
+            if (st != .stopped and st != .failed) return;
+            t.destroy();
+            _ = s.tunnels.orderedRemove(i);
+            break;
+        };
+        const t = try Tunnel.start(s.gpa, s.io, conn, rule);
+        s.tunnels.append(s.gpa, t) catch |e| {
+            t.destroy();
+            return e;
+        };
+    }
+
+    /// Stops the forward of rule `id`, in the background. Main thread.
+    pub fn stopTunnel(s: *Session, id: u64) void {
+        if (s.tunnel(id)) |t| t.stop();
+    }
+
+    /// Stops and forgets the forward of a rule that's gone. Main thread.
+    pub fn dropTunnel(s: *Session, id: u64) void {
+        for (s.tunnels.items, 0..) |t, i| if (t.rule_id == id) {
+            _ = s.tunnels.orderedRemove(i);
+            t.destroy();
+            return;
+        };
+    }
+
+    /// How many forwards are listening.
+    pub fn activeTunnels(s: *Session) usize {
+        var n: usize = 0;
+        for (s.tunnels.items) |t| {
+            if (t.active()) n += 1;
+        }
+        return n;
     }
 
     /// The shell or the connection ended, while the tab stays open.

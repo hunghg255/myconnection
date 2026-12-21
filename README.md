@@ -15,6 +15,10 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
 - **Monitor:** CPU, RAM, swap, ổ `/`, mạng, load và uptime của server ngay cạnh
   shell, kèm biểu đồ 2 phút gần nhất. Đọc `/proc` qua một kênh SSH exec, chỉ
   chạy khi mở tab Monitor (server Linux).
+- **Port forwarding:** tab **Tunnels** của mỗi host SSH. Có ba loại: Local
+  (`ssh -L`), Remote (`ssh -R`) và Dynamic (`ssh -D`, proxy SOCKS5 và HTTP
+  CONNECT). Rule được lưu theo host, có thể tự chạy khi kết nối, hiện số kết nối
+  và lượng dữ liệu đã truyền.
 - **Command palette** (`Ctrl+Shift+P`): gõ vài chữ để kết nối host, chuyển tab,
   chạy snippet, mở Settings…
 - **Snippets:** lưu các lệnh hay gõ, chạy bằng một cú bấm từ nút **Snippets**
@@ -57,13 +61,17 @@ lần đó cần có mạng.
    Host SeaweedFS mở thẳng tab **Files**, không có terminal.
 6. Tab **Monitor** (host SSH) hiện tài nguyên của server. Cần server Linux có
    `/proc`; số liệu cập nhật mỗi 2 giây, dừng khi đóng tab.
-7. `Ctrl+Shift+P` mở command palette; `Ctrl+1`…`Ctrl+9` chuyển tab.
-8. **Snippets** trên thanh terminal: thêm lệnh (tên + lệnh), bấm để gõ lệnh đó
+7. Tab **Tunnels** (host SSH): **Add Tunnel**, chọn Local / Remote / Dynamic,
+   cổng nghe và đích. Mặc định chỉ nghe trên `127.0.0.1` (Remote: `localhost`
+   của server). Tunnel chạy trên kết nối của tab đó và dừng khi đóng tab. Tick
+   **Start when the host connects** để rule tự chạy ở tab đầu tiên của host.
+8. `Ctrl+Shift+P` mở command palette; `Ctrl+1`…`Ctrl+9` chuyển tab.
+9. **Snippets** trên thanh terminal: thêm lệnh (tên + lệnh), bấm để gõ lệnh đó
    kèm Enter vào shell.
-9. **Import from SSH Config** (ở màn hình trống hoặc trong palette) thêm các host
+10. **Import from SSH Config** (ở màn hình trống hoặc trong palette) thêm các host
    chưa có từ `~/.ssh/config` vào nhóm "SSH config"; password được hỏi ở lần
    kết nối đầu. Form host có thêm **Tags** và **Label color**.
-10. Nút hình tròn nửa đen nửa trắng cạnh **New Host** (hoặc `Ctrl+,`) mở **Settings**:
+11. Nút hình tròn nửa đen nửa trắng cạnh **New Host** (hoặc `Ctrl+,`) mở **Settings**:
    sáng/tối, màu nhấn và bảng màu terminal. Chọn là áp dụng ngay và được lưu lại.
 
 Danh sách host nằm ở `%APPDATA%\myconnection\hosts.json`.
@@ -89,7 +97,7 @@ Danh sách host nằm ở `%APPDATA%\myconnection\hosts.json`.
 
 - Đăng nhập bằng SSH key, SSH agent (hiện chỉ có password và
   keyboard-interactive).
-- FTPS, jump host, port forwarding.
+- FTPS, jump host. Rule forwarding không đọc từ `~/.ssh/config`.
 - Thuật toán cũ dùng SHA-1 (`ssh-rsa`), và host key RSA trên 4096 bit.
 
 ## Cấu trúc
@@ -103,4 +111,5 @@ Danh sách host nằm ở `%APPDATA%\myconnection\hosts.json`.
 | `src/app.zig`, `host_form.zig`, `store.zig` | Cửa sổ, form host, lưu trữ |
 | `src/monitor.zig`, `monitor_tab.zig` | Đọc `/proc` của server, tab Monitor |
 | `src/commands.zig`, `snippets.zig`, `sshconfig.zig` | Command palette, snippets, nhập `~/.ssh/config` |
+| `src/ssh/forward.zig`, `src/tunnel.zig`, `proxy.zig`, `tunnels_view.zig` | Port forwarding: giao thức, engine, SOCKS5/HTTP CONNECT, tab Tunnels |
 | `tools/` | Kiểm tra với server thật ([hướng dẫn](tools/README.md)) |

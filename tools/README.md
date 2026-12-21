@@ -17,7 +17,7 @@ zig build e2e -Doptimize=ReleaseSafe -- 127.0.0.1 "test pass!123"
 What it checks: every cipher, MAC, key exchange and host key type against
 OpenSSH; a wrong password and a refused key; a shell with a PTY and a resize;
 checksums of large transfers both ways, with rekeys the server and the client
-start; a server that goes silent; and whole directory trees over SFTP, SCP and
+start; a remote forward that a direct-tcpip channel reaches, and that stops; a server that goes silent; and whole directory trees over SFTP, SCP and
 FTP, with Unicode names, cancels and refusals. Adding `denied` after the password
 runs only the check of a folder this user can read just part of.
 

@@ -14,6 +14,7 @@ const settings = @import("settings.zig");
 const commands = @import("commands.zig");
 const snippets_mod = @import("snippets.zig");
 const sshconfig = @import("sshconfig.zig");
+const tunnels_view = @import("tunnels_view.zig");
 
 pub const App = struct {
     gpa: std.mem.Allocator,
@@ -42,6 +43,7 @@ pub const App = struct {
     toasts: ui.Toasts = .{},
     palette: ui.CommandState = .{},
     snippets: snippets_mod.SnippetsView = .{},
+    tunnels: tunnels_view.TunnelsView = .{},
     /// `~/.ssh/config`, for Import; null when there's no home.
     ssh_config_path: ?[]const u8 = null,
 
@@ -158,6 +160,7 @@ pub const App = struct {
             if (s.term) |t| t.useColors(a.store.prefs.terminal);
         }
         a.reap();
+        tunnels_view.TunnelsView.autoStart(&a.store, a.sessions.items);
 
         if (c.shortcut(.{ .key = 'w', .ctrl = true, .shift = true }) and a.sessions.items.len > 0) a.closeTab(@min(a.active, a.sessions.items.len - 1));
         if (c.shortcut(.{ .key = ',', .ctrl = true })) a.settings.show();
@@ -195,6 +198,7 @@ pub const App = struct {
         a.hostKeyDialog(c);
         a.settings.view(c, &a.store, a.platform);
         a.snippets.view(c, &a.store);
+        a.tunnels.dialogs(c, &a.store, a.sessions.items);
         if (commands.view(a, c)) |act| a.run(act);
         _ = ui.toasts(c, &a.toasts);
     }
@@ -213,6 +217,10 @@ pub const App = struct {
             .settings => a.settings.show(),
             .import_ssh_config => a.importSshConfig(),
             .snippets => a.snippets.show(),
+            .add_tunnel => if (a.activeSession()) |s| {
+                s.mode = .tunnels;
+                a.tunnels.startNew(s.host_id, s.id);
+            },
             .close_tab => if (a.sessions.items.len > 0) a.closeTab(@min(a.active, a.sessions.items.len - 1)),
             .reconnect => if (a.activeSession()) |s| s.reconnect(null),
             .mode => |m| if (a.activeSession()) |s| {
@@ -431,6 +439,11 @@ pub const App = struct {
             if (a.store.find(s.host_id)) |h| if (settings.labelColor(h.color)) |lc| {
                 _ = c.leaf(.{ .width = .{ .px = 3 }, .height = .{ .px = 14 }, .radius = 2, .background = lc }, .none, null);
             };
+            const live = s.activeTunnels();
+            if (live > 0) {
+                ui.icon(c, "arrow.triangle.branch", .{ .size = 10, .color = th.accent });
+                if (live > 1) ui.text(c, c.print("{d}", .{live}), .{ .size = 10, .color = th.muted });
+            }
             ui.text(c, s.tabTitle(), .{ .size = 12, .weight = if (is_active) .medium else .regular, .color = if (is_active) th.text else th.muted });
             if (ui.button(c, "", .{ .icon = "xmark", .size = 9, .variant = .ghost }).clicked) close = i;
             ui.end(c);
@@ -453,7 +466,7 @@ pub const App = struct {
                 if (s.protocol == .ssh) {
                     ui.row(c, .{ .width = .fill, .padding = .xy(8, 5), .gap = 8, .align_items = .center });
                     var mode: usize = @backingInt(s.mode);
-                    if (ui.segmented(c, &.{ "Terminal", "Files", "Monitor" }, &mode)) {
+                    if (ui.segmented(c, &.{ "Terminal", "Files", "Monitor", "Tunnels" }, &mode)) {
                         s.mode = @fromBackingInt(@intCast(mode));
                         s.want_focus = true;
                     }
@@ -483,6 +496,7 @@ pub const App = struct {
                     },
                     .files => if (s.files_tab) |f| f.view(c),
                     .monitor => if (s.monitor) |m| m.view(c),
+                    .tunnels => a.tunnels.view(c, &a.store, s),
                 }
                 ui.end(c);
             },
@@ -491,7 +505,7 @@ pub const App = struct {
 
     fn anyDialogOpen(a: *const App) bool {
         return a.form.dialog.open or a.prompt.dialog.open or a.delete_alert.open or a.key_alert.open or
-            a.palette.overlay.open or a.snippets.dialog.open or a.snippets.list.open or a.settings.dialog.open;
+            a.palette.overlay.open or a.tunnels.anyOpen() or a.snippets.dialog.open or a.snippets.list.open or a.settings.dialog.open;
     }
 
     fn failedView(a: *App, c: *ui.Context, s: *Session) void {

@@ -19,6 +19,7 @@ const kex = @import("kex.zig");
 const hostkey = @import("hostkey.zig");
 const Transport = @import("transport.zig").Transport;
 const channel = @import("channel.zig");
+const forward = @import("forward.zig");
 pub const Channel = channel.Channel;
 
 pub const client_version = "SSH-2.0-myconnection_0.1";
@@ -136,6 +137,8 @@ pub const Conn = struct {
     state_cond: Io.Condition = .init,
     channels: std.ArrayList(*Channel) = .empty,
     next_channel: u32 = 0,
+    /// Global requests and remote forwards (`forward.zig`).
+    fwd: forward.State = .{},
     /// Why the connection ended, once it did.
     failure: ?anyerror = null,
     /// What the server said as it disconnected.
@@ -224,6 +227,7 @@ pub const Conn = struct {
         if (c.ephemeral) |*e| e.secret.wipe();
         std.crypto.secureZero(u8, &c.session_id);
         c.channels.deinit(c.gpa);
+        c.fwd.deinit(c.gpa);
         c.banner.deinit(c.gpa);
         c.gpa.destroy(c);
     }
@@ -581,21 +585,9 @@ pub const Conn = struct {
                 _ = try r.string();
                 if (try r.boolean()) try c.t.sendOrDefer(&.{msg.request_failure});
             },
-            msg.request_success, msg.request_failure => {},
-            msg.channel_open => {
-                // We ask for no forwarding: nothing may open channels to us.
-                var r: wire.Reader = .{ .buf = p[1..] };
-                _ = try r.string();
-                const sender = try r.int(u32);
-                var w = wire.Writer.init(c.gpa);
-                defer w.deinit();
-                try w.byte(msg.channel_open_failure);
-                try w.int(u32, sender);
-                try w.int(u32, 1); // administratively prohibited
-                try w.string("");
-                try w.string("");
-                try c.t.sendOrDefer(w.bytes());
-            },
+            msg.request_success, msg.request_failure => forward.onReply(c, p),
+            // Only the remote forwards we asked for may open channels to us.
+            msg.channel_open => try forward.onChannelOpen(c, p),
             msg.channel_open_confirmation...msg.channel_failure => try channel.dispatch(c, p),
             else => {
                 var w = wire.Writer.init(c.gpa);
@@ -651,11 +643,33 @@ pub const Conn = struct {
         w.byte(msg.global_request) catch return;
         w.string("keepalive@openssh.com") catch return;
         w.boolean(true) catch return;
-        c.t.send(w.bytes()) catch {};
+        forward.ask(c, w.bytes(), null, true) catch {};
     }
 
     /// Opens a session channel, or fails.
     pub fn openSession(c: *Conn) !*Channel {
         return channel.open(c);
+    }
+
+    /// Opens a channel to `host:port`, as the server reaches it (local and
+    /// dynamic forwarding). Blocks on the network.
+    pub fn openDirect(c: *Conn, host: []const u8, port: u16, origin_host: []const u8, origin_port: u16) !*Channel {
+        return channel.openDirectTcpip(c, host, port, origin_host, origin_port);
+    }
+
+    /// Has the server listen on `bind:port` and send us its connections (a
+    /// remote forward); port 0 lets it choose. The port it listens on.
+    pub fn listenRemote(c: *Conn, bind: []const u8, port: u16) !u16 {
+        return forward.listen(c, bind, port);
+    }
+
+    /// The next connection to a remote forward; null once it's stopped.
+    pub fn acceptRemote(c: *Conn, port: u16) ?*Channel {
+        return forward.acceptRemote(c, port);
+    }
+
+    /// Stops a remote forward.
+    pub fn unlistenRemote(c: *Conn, bind: []const u8, port: u16) void {
+        forward.unlisten(c, bind, port);
     }
 };

@@ -53,4 +53,6 @@ test {
     _ = @import("settings.zig");
     _ = @import("monitor.zig");
     _ = @import("sshconfig.zig");
+    _ = @import("proxy.zig");
+    _ = @import("tunnel.zig");
 }

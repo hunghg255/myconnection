@@ -42,6 +42,30 @@ pub const Snippet = struct {
     command: []const u8 = "",
 };
 
+pub const ForwardKind = enum { local, remote, dynamic };
+
+/// A port forwarding rule of a host, started on its SSH connection.
+pub const Forward = struct {
+    id: u64 = 0,
+    host_id: u64 = 0,
+    /// `ForwardKind` by name: one this version doesn't know reads as local.
+    kind: []const u8 = "local",
+    /// Where it listens: on this computer (local, dynamic) or on the server
+    /// (remote).
+    bind_host: []const u8 = "127.0.0.1",
+    bind_port: u16 = 0,
+    /// Where connections go: as the server reaches it (local), or as this
+    /// computer does (remote). Dynamic asks each client.
+    dest_host: []const u8 = "",
+    dest_port: u16 = 0,
+    /// Starts as the host connects.
+    auto_start: bool = false,
+
+    pub fn kindOf(f: Forward) ForwardKind {
+        return std.meta.stringToEnum(ForwardKind, f.kind) orelse .local;
+    }
+};
+
 /// A host key the user accepted, trust on first use, as ~/.ssh/known_hosts.
 pub const KnownHost = struct {
     /// `host:port`.
@@ -93,6 +117,7 @@ const File = struct {
     known_hosts: []const KnownHost = &.{},
     settings: FilePrefs = .{},
     snippets: []const Snippet = &.{},
+    forwards: []const Forward = &.{},
 };
 
 fn prefsFromFile(f: FilePrefs) Prefs {
@@ -128,6 +153,8 @@ pub const Store = struct {
     hosts: std.ArrayList(Host) = .empty,
     known: std.ArrayList(KnownHost) = .empty,
     snippets: std.ArrayList(Snippet) = .empty,
+    forwards: std.ArrayList(Forward) = .empty,
+    next_forward_id: u64 = 1,
     next_id: u64 = 1,
     prefs: Prefs = .{},
 
@@ -142,6 +169,57 @@ pub const Store = struct {
         s.known.deinit(s.gpa);
         for (s.snippets.items) |x| s.freeSnippet(x);
         s.snippets.deinit(s.gpa);
+        for (s.forwards.items) |f| s.freeForward(f);
+        s.forwards.deinit(s.gpa);
+    }
+
+    fn freeForward(s: *Store, f: Forward) void {
+        s.gpa.free(f.kind);
+        s.gpa.free(f.bind_host);
+        s.gpa.free(f.dest_host);
+    }
+
+    fn dupeForward(s: *Store, f: Forward) !Forward {
+        var o = f;
+        o.kind = try s.gpa.dupe(u8, f.kind);
+        errdefer s.gpa.free(o.kind);
+        o.bind_host = try s.gpa.dupe(u8, f.bind_host);
+        errdefer s.gpa.free(o.bind_host);
+        o.dest_host = try s.gpa.dupe(u8, f.dest_host);
+        return o;
+    }
+
+    /// Adds `f` as a new rule, or replaces the rule with its id, and saves.
+    /// The id it has now.
+    pub fn putForward(s: *Store, f: Forward) !u64 {
+        var copy = try s.dupeForward(f);
+        errdefer s.freeForward(copy);
+        if (copy.id != 0) {
+            if (s.findForward(copy.id)) |old| {
+                s.freeForward(old.*);
+                old.* = copy;
+                s.save();
+                return copy.id;
+            }
+        }
+        copy.id = s.next_forward_id;
+        s.next_forward_id += 1;
+        try s.forwards.append(s.gpa, copy);
+        s.save();
+        return copy.id;
+    }
+
+    pub fn findForward(s: *Store, id: u64) ?*Forward {
+        for (s.forwards.items) |*f| if (f.id == id) return f;
+        return null;
+    }
+
+    pub fn removeForward(s: *Store, id: u64) void {
+        for (s.forwards.items, 0..) |f, i| if (f.id == id) {
+            s.freeForward(s.forwards.orderedRemove(i));
+            s.save();
+            return;
+        };
     }
 
     fn freeSnippet(s: *Store, x: Snippet) void {
@@ -202,11 +280,15 @@ pub const Store = struct {
         }
         for (f.known_hosts) |k| try s.remember(k.address, k.algorithm, k.fingerprint);
         for (f.snippets) |x| try s.addSnippet(x);
+        for (f.forwards) |x| {
+            try s.forwards.append(s.gpa, try s.dupeForward(x));
+            s.next_forward_id = @max(s.next_forward_id, x.id + 1);
+        }
         s.prefs = prefsFromFile(f.settings);
     }
 
     pub fn toJson(s: *Store, gpa: std.mem.Allocator) ![]u8 {
-        return std.json.Stringify.valueAlloc(gpa, File{ .hosts = s.hosts.items, .known_hosts = s.known.items, .settings = prefsToFile(s.prefs), .snippets = s.snippets.items }, .{ .whitespace = .indent_2 });
+        return std.json.Stringify.valueAlloc(gpa, File{ .hosts = s.hosts.items, .known_hosts = s.known.items, .settings = prefsToFile(s.prefs), .snippets = s.snippets.items, .forwards = s.forwards.items }, .{ .whitespace = .indent_2 });
     }
 
     /// Writes the file: to a temporary one first, so a crash can't leave half.
@@ -256,6 +338,13 @@ pub const Store = struct {
             _ = myzig.secrets.delete(secret_service, h.secretAccount(&buf)) catch {};
             s.freeHost(h);
             _ = s.hosts.orderedRemove(i);
+            // Its forwarding rules go with it.
+            var j: usize = 0;
+            while (j < s.forwards.items.len) {
+                if (s.forwards.items[j].host_id == id) {
+                    s.freeForward(s.forwards.orderedRemove(j));
+                } else j += 1;
+            }
             s.save();
             return;
         };
@@ -439,4 +528,25 @@ test "colors, tags and snippets survive a round trip" {
     try std.testing.expect(!b.hasHost("h", 22, "admin"));
     b.removeSnippet(0);
     try std.testing.expectEqual(0, b.snippets.items.len);
+}
+
+test "forwarding rules survive a round trip" {
+    const gpa = std.testing.allocator;
+    var a: Store = .init(gpa, std.testing.io, null);
+    defer a.deinit();
+    const host = try a.put(.{ .host = "h", .user = "root" });
+    const fid = try a.putForward(.{ .host_id = host, .kind = "remote", .bind_host = "localhost", .bind_port = 9000, .dest_host = "127.0.0.1", .dest_port = 3000, .auto_start = true });
+    _ = try a.putForward(.{ .id = fid, .host_id = host, .kind = "remote", .bind_host = "localhost", .bind_port = 9001, .dest_host = "127.0.0.1", .dest_port = 3000 });
+    const json = try a.toJson(gpa);
+    defer gpa.free(json);
+    var b: Store = .init(gpa, std.testing.io, null);
+    defer b.deinit();
+    try b.loadFrom(json);
+    try std.testing.expectEqual(1, b.forwards.items.len);
+    const f = b.findForward(fid).?;
+    try std.testing.expectEqual(.remote, f.kindOf());
+    try std.testing.expectEqual(9001, f.bind_port);
+    try std.testing.expect(try b.putForward(.{ .host_id = host }) > fid);
+    b.removeForward(fid);
+    try std.testing.expect(b.findForward(fid) == null);
 }
