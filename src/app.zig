@@ -15,6 +15,9 @@ const term_tab = @import("term_tab.zig");
 const commands = @import("commands.zig");
 const snippets_mod = @import("snippets.zig");
 const sshconfig = @import("sshconfig.zig");
+const importers = @import("importers.zig");
+const keys = @import("keys.zig");
+const builtin = @import("builtin");
 const tunnels_view = @import("tunnels_view.zig");
 const keysetup = @import("keysetup.zig");
 
@@ -322,6 +325,8 @@ pub const App = struct {
             .new_host => a.form.startNew(),
             .settings => a.settings.show(),
             .import_ssh_config => a.importSshConfig(),
+            .import_putty => a.importPutty(),
+            .import_mobaxterm => a.importMobaXterm(),
             .snippets => a.snippets.show(),
             .add_tunnel => if (a.activeSession()) |s| {
                 s.mode = .tunnels;
@@ -380,6 +385,66 @@ pub const App = struct {
             _ = a.toasts.add(.{ .title = "Nothing new to import", .description = std.fmt.allocPrint(al, "{d} hosts in {s}, all saved already.", .{ got.found, path }) catch "" });
         } else {
             _ = a.toasts.add(.{ .title = std.fmt.allocPrint(al, "Imported {d} hosts", .{added}) catch "Imported", .description = "They're in the group \"SSH config\". A host with an IdentityFile logs in with that key; the others ask for a password the first time.", .kind = .success });
+        }
+    }
+
+    /// PuTTY's sessions where PuTTY keeps them, or else from a .reg file
+    /// exported from regedit.
+    fn importPutty(a: *App) void {
+        var arena: std.heap.ArenaAllocator = .init(a.gpa);
+        defer arena.deinit();
+        const al = arena.allocator();
+        var found = importers.puttySessions(al, a.io, keys.home) catch importers.Found{ .sessions = &.{} };
+        var source: []const u8 = if (builtin.os.tag == .windows) "PuTTY's saved sessions" else "~/.putty/sessions";
+        if (found.sessions.len == 0 and found.skipped == 0) {
+            const path = a.chooseFile(al, "PuTTY's sessions, exported from regedit (.reg)", &.{"reg"}, keys.home) orelse return;
+            found = a.readImport(al, path, .putty) orelse return;
+            source = std.fs.path.basename(path);
+        }
+        a.reportImport(al, importers.save(&a.store, found, "PuTTY"), source);
+    }
+
+    /// MobaXterm's bookmarks, from MobaXterm.ini or a .mxtsessions export.
+    fn importMobaXterm(a: *App) void {
+        var arena: std.heap.ArenaAllocator = .init(a.gpa);
+        defer arena.deinit();
+        const al = arena.allocator();
+        const dir = if (keys.home) |h| (if (builtin.os.tag == .windows) std.fs.path.join(al, &.{ h, "AppData", "Roaming", "MobaXterm" }) catch h else h) else null;
+        const path = a.chooseFile(al, "MobaXterm.ini, or sessions exported from MobaXterm (.mxtsessions)", &.{ "ini", "mxtsessions" }, dir) orelse return;
+        const found = a.readImport(al, path, .mobaxterm) orelse return;
+        a.reportImport(al, importers.save(&a.store, found, "MobaXterm"), std.fs.path.basename(path));
+    }
+
+    fn chooseFile(a: *App, al: std.mem.Allocator, title: []const u8, extensions: []const []const u8, dir: ?[]const u8) ?[]const u8 {
+        const paths = myzig.dialog.open(a.gpa, .{ .title = title, .button = "Import", .extensions = extensions, .directory = dir orelse "", .show_hidden = true }) catch return null;
+        const got = paths orelse return null;
+        defer myzig.dialog.freePaths(a.gpa, got);
+        if (got.len == 0) return null;
+        return al.dupe(u8, got[0]) catch null;
+    }
+
+    fn readImport(a: *App, al: std.mem.Allocator, path: []const u8, kind: enum { putty, mobaxterm }) ?importers.Found {
+        const data = std.Io.Dir.cwd().readFileAlloc(a.io, path, al, .limited(16 << 20)) catch {
+            _ = a.toasts.add(.{ .title = "Couldn't read the file", .description = path, .kind = .@"error" });
+            return null;
+        };
+        return switch (kind) {
+            .putty => importers.parsePuttyReg(al, data),
+            .mobaxterm => importers.parseMobaXterm(al, data, keys.home),
+        } catch {
+            _ = a.toasts.add(.{ .title = "Couldn't read the file", .description = "Its text isn't what that program writes.", .kind = .@"error" });
+            return null;
+        };
+    }
+
+    fn reportImport(a: *App, al: std.mem.Allocator, r: importers.Result, source: []const u8) void {
+        const others = if (r.skipped > 0) std.fmt.allocPrint(al, " Left out {d} of other kinds (Telnet, RDP, serial...).", .{r.skipped}) catch "" else "";
+        if (r.found == 0) {
+            _ = a.toasts.add(.{ .title = "No SSH sessions found", .description = std.fmt.allocPrint(al, "None in {s}.{s}", .{ source, others }) catch "" });
+        } else if (r.added == 0) {
+            _ = a.toasts.add(.{ .title = "Nothing new to import", .description = std.fmt.allocPrint(al, "{d} SSH sessions in {s}, all saved already.{s}", .{ r.found, source, others }) catch "" });
+        } else {
+            _ = a.toasts.add(.{ .title = std.fmt.allocPrint(al, "Imported {d} hosts", .{r.added}) catch "Imported", .description = std.fmt.allocPrint(al, "From {s}. Each asks for its password the first time.{s}{s}", .{ source, if (r.ppk > 0) " Convert the .ppk keys with PuTTYgen (Conversions, Export OpenSSH key) and choose them in the host's settings." else "", others }) catch "", .kind = .success });
         }
     }
 
@@ -532,6 +597,10 @@ pub const App = struct {
             ui.row(c, .{ .gap = 8 });
             if (ui.button(c, "New Host", .{ .icon = "plus", .variant = .primary }).clicked) a.form.startNew();
             if (ui.button(c, "Import from SSH Config", .{ .icon = "doc.text" }).clicked) a.importSshConfig();
+            ui.end(c);
+            ui.row(c, .{ .gap = 8 });
+            if (ui.button(c, "Import from PuTTY", .{ .size = 12, .variant = .ghost }).clicked) a.importPutty();
+            if (ui.button(c, "Import from MobaXterm…", .{ .size = 12, .variant = .ghost }).clicked) a.importMobaXterm();
             ui.end(c);
         }
         ui.row(c, .{ .gap = 6, .align_items = .center, .padding = .{ .top = 6 } });

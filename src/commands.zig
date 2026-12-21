@@ -10,6 +10,8 @@ pub const Action = union(enum) {
     new_host,
     settings,
     import_ssh_config,
+    import_putty,
+    import_mobaxterm,
     snippets,
     add_tunnel,
     close_tab,
@@ -68,6 +70,8 @@ pub fn view(a: *App, c: *ui.Context) ?Action {
 
     add(al, &items, &actions, .{ .title = "New Host…", .group = "Hosts", .keywords = "add create server", .icon = "plus" }, .new_host);
     add(al, &items, &actions, .{ .title = "Import from SSH Config", .group = "Hosts", .keywords = "~/.ssh/config openssh", .icon = "doc.text" }, .import_ssh_config);
+    add(al, &items, &actions, .{ .title = "Import from PuTTY", .group = "Hosts", .keywords = "putty sessions registry .reg windows", .icon = "doc.text" }, .import_putty);
+    add(al, &items, &actions, .{ .title = "Import from MobaXterm…", .group = "Hosts", .keywords = "mobaxterm ini mxtsessions bookmarks windows", .icon = "doc.text" }, .import_mobaxterm);
     for (a.store.hosts.items) |h| {
         const where = if (h.user.len > 0) c.print("{s}@{s} {s} {s}", .{ h.user, h.host, h.group, h.tags }) else c.print("{s} {s} {s}", .{ h.host, h.group, h.tags });
         add(al, &items, &actions, .{ .title = c.print("Connect to {s}", .{h.label()}), .group = "Hosts", .keywords = where, .icon = "arrow.right" }, .{ .connect = h.id });

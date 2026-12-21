@@ -27,6 +27,11 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
   nhau; *Split: Another Terminal on This Server* mở thêm một phiên tới server
   đang xem. **Broadcast** gửi những gì gõ (kể cả snippet) vào mọi terminal; bỏ
   dấu **Broadcast** ở ô nào thì ô đó không nhận.
+- **Import từ PuTTY / MobaXterm:** *Import from PuTTY* đọc session đã lưu
+  (registry trên Windows, `~/.putty/sessions` trên Linux); không có thì chọn
+  file `.reg` export từ regedit (`HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions`).
+  *Import from MobaXterm…* đọc `MobaXterm.ini` hoặc file `.mxtsessions`, giữ
+  thư mục bookmark làm group. Chỉ lấy session SSH; mật khẩu không import.
 - **Jump host (`ssh -J`):** vào server nằm sau bastion. Chọn bastion (một host
   SSH đã lưu) ở ô **Jump host** trong form; terminal, file, monitor và tunnel
   đều đi qua nó. Import từ `~/.ssh/config` đọc cả `ProxyJump` (một chặng).
