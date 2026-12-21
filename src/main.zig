@@ -62,4 +62,5 @@ test {
     _ = @import("term_tab.zig");
     _ = @import("session.zig");
     _ = @import("importers.zig");
+    _ = @import("backup.zig");
 }

@@ -51,6 +51,7 @@ pub fn terminalColors(index: usize) TerminalColors {
 
 pub const SettingsView = struct {
     dialog: ui.OverlayState = .{},
+    backup: @import("backup_view.zig").BackupView = .{},
     terminal_box: ui.SelectState = .{},
 
     pub fn show(s: *SettingsView) void {
@@ -58,6 +59,7 @@ pub const SettingsView = struct {
     }
 
     pub fn view(s: *SettingsView, c: *ui.Context, store: *Store, app: ?*myzig.App) void {
+        s.backup.view(c, store);
         const d = ui.dialog(c, &s.dialog, .{ .width = .{ .px = 460 } }) orelse return;
         defer d.end();
         ui.text(c, "Settings", .{ .size = 16, .weight = .bold });
@@ -83,6 +85,20 @@ pub const SettingsView = struct {
             const f = form.field("Terminal colors", .{});
             if (ui.select(c, &prefs.terminal, &store_mod.terminal_themes, &s.terminal_box, .{ .width = .{ .px = 240 } }).changed) changed = true;
             terminalPreview(c, prefs.terminal);
+            f.end();
+        }
+        {
+            const f = form.field("Backup", .{});
+            ui.row(c, .{ .gap = 8 });
+            if (ui.button(c, "Back Up…", .{ .size = 12 }).clicked) {
+                s.dialog.close();
+                s.backup.startSave();
+            }
+            if (ui.button(c, "Restore…", .{ .size = 12 }).clicked) {
+                s.dialog.close();
+                s.backup.startRestore();
+            }
+            ui.end(c);
             f.end();
         }
         {

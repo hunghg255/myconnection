@@ -33,6 +33,11 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
   file `.reg` export từ regedit (`HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions`).
   *Import from MobaXterm…* đọc `MobaXterm.ini` hoặc file `.mxtsessions`, giữ
   thư mục bookmark làm group. Chỉ lấy session SSH; mật khẩu không import, key `.ppk` dùng được luôn.
+- **Backup / khôi phục:** Settings → Backup → **Back Up…** ghi host, snippet,
+  rule forwarding, host key đã tin và (tuỳ chọn) mật khẩu, secret 2FA vào một
+  file `.mycbackup` khoá bằng passphrase (Argon2id + XChaCha20-Poly1305, quyền
+  0600). **Restore…** gộp vào máy hiện tại: host đã có (cùng địa chỉ, cổng,
+  user) giữ nguyên, không ghi đè gì.
 - **Jump host (`ssh -J`):** vào server nằm sau bastion. Chọn bastion (một host
   SSH đã lưu) ở ô **Jump host** trong form; terminal, file, monitor và tunnel
   đều đi qua nó. Import từ `~/.ssh/config` đọc cả `ProxyJump` (một chặng).

@@ -326,6 +326,8 @@ pub const App = struct {
             .settings => a.settings.show(),
             .import_ssh_config => a.importSshConfig(),
             .import_putty => a.importPutty(),
+            .backup => a.settings.backup.startSave(),
+            .restore => a.settings.backup.startRestore(),
             .import_mobaxterm => a.importMobaXterm(),
             .snippets => a.snippets.show(),
             .add_tunnel => if (a.activeSession()) |s| {
@@ -882,7 +884,7 @@ pub const App = struct {
 
     fn anyDialogOpen(a: *const App) bool {
         return a.form.dialog.open or a.prompt.dialog.open or a.delete_alert.open or a.key_alert.open or a.unsaved_alert.open or a.qa_dialog.open or
-            a.palette.overlay.open or a.tunnels.anyOpen() or a.key_setup.dialog.open or a.snippets.dialog.open or a.snippets.list.open or a.settings.dialog.open;
+            a.palette.overlay.open or a.tunnels.anyOpen() or a.key_setup.dialog.open or a.snippets.dialog.open or a.snippets.list.open or a.settings.dialog.open or a.settings.backup.dialog.open;
     }
 
     fn failedView(a: *App, c: *ui.Context, s: *Session) void {
