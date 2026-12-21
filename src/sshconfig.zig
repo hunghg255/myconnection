@@ -2,7 +2,8 @@
 //! that names one machine, with its HostName, User and Port. Patterns
 //! (`*`, `?`, `!`) and `Match` blocks describe many hosts, not one, so they
 //! become none; `Host *` gives the others its User and Port when they have
-//! none. Include, ProxyJump and keys are not read.
+//! none. A host's first IdentityFile makes it log in with that key.
+//! Include and ProxyJump are not read.
 const std = @import("std");
 const Store = @import("store.zig").Store;
 
@@ -11,6 +12,8 @@ pub const Entry = struct {
     host: []const u8,
     user: []const u8 = "",
     port: u16 = 22,
+    /// IdentityFile, as written (`~/` and all).
+    key: []const u8 = "",
 };
 
 const Block = struct {
@@ -18,6 +21,7 @@ const Block = struct {
     hostname: ?[]const u8 = null,
     user: ?[]const u8 = null,
     port: ?u16 = null,
+    key: ?[]const u8 = null,
     /// `Host *`, or another all-pattern line: defaults, not hosts.
     defaults: bool = false,
     skip: bool = false,
@@ -69,15 +73,19 @@ pub fn parse(a: std.mem.Allocator, text: []const u8) ![]Entry {
                 if (b.user == null) b.user = kv.value;
             } else if (std.ascii.eqlIgnoreCase(kv.key, "Port")) {
                 if (b.port == null) b.port = std.fmt.parseInt(u16, kv.value, 10) catch null;
+            } else if (std.ascii.eqlIgnoreCase(kv.key, "IdentityFile")) {
+                if (b.key == null) b.key = kv.value;
             }
         }
     }
 
     var default_user: []const u8 = "";
     var default_port: u16 = 22;
+    var default_key: []const u8 = "";
     for (blocks.items) |b| if (b.defaults) {
         if (b.user) |u| default_user = u;
         if (b.port) |p| default_port = p;
+        if (b.key) |k| default_key = k;
         break;
     };
 
@@ -88,7 +96,7 @@ pub fn parse(a: std.mem.Allocator, text: []const u8) ![]Entry {
             const host = b.hostname orelse alias;
             // %h and the like stand for the alias.
             const real = if (std.mem.indexOfScalar(u8, host, '%') != null) alias else host;
-            try out.append(a, .{ .alias = alias, .host = real, .user = b.user orelse default_user, .port = b.port orelse default_port });
+            try out.append(a, .{ .alias = alias, .host = real, .user = b.user orelse default_user, .port = b.port orelse default_port, .key = b.key orelse default_key });
         }
     }
     return out.items;
@@ -104,7 +112,7 @@ pub fn importFile(a: std.mem.Allocator, io: std.Io, path: []const u8, store: *St
     for (entries) |e| {
         const user = if (e.user.len > 0) e.user else "root";
         if (store.hasHost(e.host, e.port, user)) continue;
-        _ = store.put(.{ .name = if (std.mem.eql(u8, e.alias, e.host)) "" else e.alias, .group = "SSH config", .host = e.host, .port = e.port, .user = user }) catch continue;
+        _ = store.put(.{ .name = if (std.mem.eql(u8, e.alias, e.host)) "" else e.alias, .group = "SSH config", .host = e.host, .port = e.port, .user = user, .auth = if (e.key.len > 0) .key else .password, .key_path = e.key }) catch continue;
         added += 1;
     }
     return .{ .found = entries.len, .added = added };
@@ -145,6 +153,8 @@ test "hosts, their settings and the defaults of Host *" {
         \\    Port=2222
         \\Host db
         \\  hostname = "db.internal"
+        \\  IdentityFile ~/.ssh/db_key
+        \\  IdentityFile ~/.ssh/other
         \\Host *.example.com
         \\  User nobody
         \\Match host foo
@@ -164,5 +174,7 @@ test "hosts, their settings and the defaults of Host *" {
     try std.testing.expectEqualStrings("db.internal", e[2].host);
     try std.testing.expectEqualStrings("root", e[2].user);
     try std.testing.expectEqual(2200, e[2].port);
+    try std.testing.expectEqualStrings("~/.ssh/db_key", e[2].key);
+    try std.testing.expectEqualStrings("", e[0].key);
     try std.testing.expectEqualStrings("plain", e[3].host);
 }

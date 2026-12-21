@@ -104,9 +104,10 @@ pub const App = struct {
                 a.gpa.free(pw);
             }
             a.openWith(h, pw);
-        } else if (h.protocol == .seaweedfs) {
+        } else if (h.protocol == .seaweedfs or (h.protocol == .ssh and h.auth == .key)) {
             // Most filers ask for nothing; one that does says so, and its
-            // tab then asks for a token.
+            // tab then asks for a token. Most keys have no passphrase; one
+            // that does says so, and the tab asks for it.
             a.openWith(h, "");
         } else a.prompt.start(h);
     }
@@ -263,7 +264,7 @@ pub const App = struct {
         if (added == 0) {
             _ = a.toasts.add(.{ .title = "Nothing new to import", .description = std.fmt.allocPrint(al, "{d} hosts in {s}, all saved already.", .{ got.found, path }) catch "" });
         } else {
-            _ = a.toasts.add(.{ .title = std.fmt.allocPrint(al, "Imported {d} hosts", .{added}) catch "Imported", .description = "They're in the group \"SSH config\". Each asks for its password the first time.", .kind = .success });
+            _ = a.toasts.add(.{ .title = std.fmt.allocPrint(al, "Imported {d} hosts", .{added}) catch "Imported", .description = "They're in the group \"SSH config\". A host with an IdentityFile logs in with that key; the others ask for a password the first time.", .kind = .success });
         }
     }
 
@@ -432,7 +433,7 @@ pub const App = struct {
             const it = ui.pressable(c, .{ .direction = .row, .padding = .{ .left = 10, .right = 3 }, .gap = 6, .align_items = .center, .radius = 5, .background = if (is_active) th.background else null, .border = if (is_active) th.border else null }, if (is_active) null else th.surface_hover);
             const color = switch (s.phase) {
                 .connecting => th.warning,
-                .failed => th.danger,
+                .failed => if (s.wants_passphrase) th.warning else th.danger,
                 .ready => if (s.ended()) th.muted else th.success,
             };
             _ = c.leaf(.{ .width = .{ .px = 7 }, .height = .{ .px = 7 }, .radius = 4, .background = color }, .none, null);
@@ -512,13 +513,18 @@ pub const App = struct {
         const th = c.theme;
         ui.column(c, .{ .width = .fill, .height = .fill, .align_items = .center, .justify = .center, .gap = 12, .padding = .all(24) });
         defer ui.end(c);
-        ui.icon(c, "exclamationmark.triangle", .{ .size = 28, .color = th.danger });
-        ui.text(c, c.print("Couldn't connect to {s}", .{s.address}), .{ .size = 15, .weight = .semibold });
+        if (s.wants_passphrase) {
+            ui.text(c, c.print("Unlock the key for {s}", .{s.address}), .{ .size = 15, .weight = .semibold });
+        } else {
+            ui.icon(c, "exclamationmark.triangle", .{ .size = 28, .color = th.danger });
+            ui.text(c, c.print("Couldn't connect to {s}", .{s.address}), .{ .size = 15, .weight = .semibold });
+        }
         ui.column(c, .{ .width = .{ .px = 420 }, .align_items = .center });
         ui.text(c, s.failure, .{ .size = 13, .color = th.muted, .wrap = s.failure.len > 60 });
         ui.end(c);
         if (s.wants_password) {
-            const r = ui.textField(c, &a.retry_password, .{ .password = true, .width = .{ .px = 280 }, .label = "Password", .placeholder = "Try another password" });
+            const key = s.auth == .key;
+            const r = ui.textField(c, &a.retry_password, .{ .password = true, .width = .{ .px = 280 }, .label = if (key) "Passphrase" else "Password", .placeholder = if (key) "The key's passphrase" else "Try another password" });
             const pw = a.retry_password.text();
             const go = ui.button(c, "Connect and Save", .{ .size = 12, .variant = .primary, .disabled = pw.len == 0 }).clicked;
             if ((go or r.submitted) and pw.len > 0) {

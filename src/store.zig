@@ -23,6 +23,11 @@ pub const Host = struct {
     color: []const u8 = "",
     /// Words to find it by, separated by commas.
     tags: []const u8 = "",
+    /// SSH only: how it logs in. With a key, the saved secret is the key's
+    /// passphrase.
+    auth: Auth = .password,
+    /// The private key's file; empty for the usual ones in ~/.ssh.
+    key_path: []const u8 = "",
 
     pub fn label(h: Host) []const u8 {
         return if (h.name.len > 0) h.name else h.host;
@@ -41,6 +46,8 @@ pub const Snippet = struct {
     name: []const u8 = "",
     command: []const u8 = "",
 };
+
+pub const Auth = enum { password, key };
 
 pub const ForwardKind = enum { local, remote, dynamic };
 
@@ -235,6 +242,7 @@ pub const Store = struct {
         s.gpa.free(h.start_dir);
         s.gpa.free(h.color);
         s.gpa.free(h.tags);
+        s.gpa.free(h.key_path);
     }
 
     fn freeKnown(s: *Store, k: KnownHost) void {
@@ -252,6 +260,7 @@ pub const Store = struct {
         o.start_dir = try s.gpa.dupe(u8, h.start_dir);
         o.color = try s.gpa.dupe(u8, h.color);
         o.tags = try s.gpa.dupe(u8, h.tags);
+        o.key_path = try s.gpa.dupe(u8, h.key_path);
         return o;
     }
 
@@ -404,11 +413,12 @@ test "hosts and keys survive a round trip, without passwords" {
     const gpa = std.testing.allocator;
     var a: Store = .init(gpa, std.testing.io, null);
     defer a.deinit();
-    const id = try a.put(.{ .name = "web", .host = "1.2.3.4", .port = 2200, .user = "root", .group = "prod" });
+    const id = try a.put(.{ .name = "web", .host = "1.2.3.4", .port = 2200, .user = "root", .group = "prod", .auth = .key, .key_path = "~/.ssh/web" });
     try a.remember("1.2.3.4:2200", "ssh-ed25519", "SHA256:abc");
     const json = try a.toJson(gpa);
     defer gpa.free(json);
-    try std.testing.expect(std.mem.indexOf(u8, json, "password") == null);
+    // No field holds a password ("auth" may name the method).
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"password\":") == null);
 
     var b: Store = .init(gpa, std.testing.io, null);
     defer b.deinit();
@@ -416,6 +426,8 @@ test "hosts and keys survive a round trip, without passwords" {
     const h = b.find(id).?;
     try std.testing.expectEqualStrings("web", h.name);
     try std.testing.expectEqual(2200, h.port);
+    try std.testing.expectEqual(.key, h.auth);
+    try std.testing.expectEqualStrings("~/.ssh/web", h.key_path);
     try std.testing.expectEqual(.trusted, b.trust("1.2.3.4:2200", "ssh-ed25519", "SHA256:abc"));
     // New ids don't reuse old ones.
     const next = try b.put(.{ .host = "x" });

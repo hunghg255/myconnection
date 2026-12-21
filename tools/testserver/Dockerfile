@@ -8,6 +8,9 @@ RUN mkdir -p /etc/vsftpd && printf '%s\n' \
   pasv_enable=YES pasv_min_port=21100 pasv_max_port=21110 pasv_address=127.0.0.1 \
   background=NO > /etc/vsftpd/vsftpd.conf
 RUN printf '%s\n' 'PasswordAuthentication yes' 'PermitRootLogin no' 'Subsystem sftp /usr/lib/ssh/sftp-server' > /etc/ssh/sshd_config.d/test.conf || true
+# The public halves of src/ssh/testkeys, for the key login checks.
+COPY authorized_keys /home/testuser/.ssh/authorized_keys
+RUN chown -R testuser:testuser /home/testuser/.ssh && chmod 700 /home/testuser/.ssh && chmod 600 /home/testuser/.ssh/authorized_keys
 COPY start.sh /start.sh
 RUN chmod +x /start.sh
 CMD ["/start.sh"]

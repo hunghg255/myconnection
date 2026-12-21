@@ -14,6 +14,7 @@ const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const wire = @import("wire.zig");
+const userkey = @import("userkey.zig");
 const cipher = @import("cipher.zig");
 const kex = @import("kex.zig");
 const hostkey = @import("hostkey.zig");
@@ -80,6 +81,9 @@ pub const Options = struct {
     port: u16 = 22,
     user: []const u8,
     password: []const u8,
+    /// Keys to try, in order, before the password. With keys, an empty
+    /// password means none.
+    keys: []const *const userkey.Key = &.{},
     verifier: Verifier,
     /// Seconds between keepalives; 0 for none.
     keepalive: u32 = 30,
@@ -93,6 +97,8 @@ pub const Error = error{
     HostKeyRejected,
     HostKeyChanged,
     AuthFailed,
+    /// The server took none of the keys, and there was no password to try.
+    KeyRefused,
     PasswordExpired,
     ProtocolError,
     BadVersion,
@@ -182,6 +188,7 @@ pub const Conn = struct {
         c.opts.host = "";
         c.opts.user = "";
         c.opts.password = "";
+        c.opts.keys = &.{};
         c.state_lock.unlock(io);
         if (failure) |err| return err;
         return c;
@@ -475,6 +482,14 @@ pub const Conn = struct {
         @memcpy(methods_buf[0..n], listed[0..n]);
         const methods = methods_buf[0..n];
 
+        if (c.opts.keys.len > 0 and wire.listHas(methods, "publickey")) {
+            for (c.opts.keys) |key| {
+                for (key.algorithms()) |algo| {
+                    if (try c.tryKey(key, algo)) return;
+                }
+            }
+        }
+        if (c.opts.keys.len > 0 and c.opts.password.len == 0) return error.KeyRefused;
         if (wire.listHas(methods, "password")) {
             if (try c.tryPassword()) return;
         }
@@ -482,6 +497,32 @@ pub const Conn = struct {
             if (try c.tryKeyboardInteractive()) return;
         }
         return error.AuthFailed;
+    }
+
+    /// RFC 4252 section 7: signs the session id and the request itself, so
+    /// the signature is good for this connection only.
+    fn tryKey(c: *Conn, key: *const userkey.Key, algo: []const u8) !bool {
+        var w = wire.Writer.init(c.gpa);
+        defer w.deinit();
+        try w.string(&c.session_id);
+        const start = w.bytes().len;
+        try w.byte(msg.userauth_request);
+        try w.string(c.opts.user);
+        try w.string("ssh-connection");
+        try w.string("publickey");
+        try w.boolean(true);
+        try w.string(algo);
+        try w.string(key.publicBlob());
+        const sig = try key.sign(c.gpa, algo, w.bytes());
+        defer c.gpa.free(sig);
+        try w.string(sig);
+        try c.t.send(w.bytes()[start..]);
+        const p = try c.nextAuthPacket();
+        return switch (p[0]) {
+            msg.userauth_success => true,
+            msg.userauth_failure => false,
+            else => error.ProtocolError,
+        };
     }
 
     fn sendAuthRequest(c: *Conn, method: []const u8, password: ?[]const u8) !void {

@@ -57,6 +57,14 @@ pub fn wordsFor(err: anyerror, words: []const u8) []const u8 {
 pub fn describe(err: anyerror) []const u8 {
     return switch (err) {
         error.AuthFailed => "The server refused this user name and password.",
+        error.KeyEncrypted => "The key is protected by a passphrase.",
+        error.WrongPassphrase => "That passphrase doesn't unlock the key.",
+        error.KeyRefused => "The server didn't accept the key for this user. Its public half (the .pub file) must be in ~/.ssh/authorized_keys on the server.",
+        error.KeyFileMissing => "The key file isn't there. Choose it again in the host's settings.",
+        error.NoKeyFound => "There's no key in ~/.ssh (id_ed25519, id_ecdsa or id_rsa). Choose the key file in the host's settings.",
+        error.UnsupportedKeyFormat => "That file isn't a private key this app reads (OpenSSH or PEM). Convert a PuTTY .ppk with PuTTYgen: Conversions, Export OpenSSH key.",
+        error.UnsupportedKeyType => "This kind or size of key isn't supported. Use Ed25519, ECDSA (P-256, P-384) or RSA of 2048 to 4096 bits.",
+        error.BadKey => "The key file is damaged.",
         error.PasswordExpired => "The server says this password has expired. Change it from another client.",
         error.ConnectionRefused => "Nothing is listening at that address and port.",
         error.UnknownHostName, error.NameServerFailure, error.HostLacksNetworkAddresses, error.InvalidHostName, error.NoAddressReturned => "That host name can't be found.",

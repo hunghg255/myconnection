@@ -23,6 +23,7 @@ pub fn main(init: std.process.Init) !void {
     defer if (store_path) |p| gpa.free(p);
 
     const home = init.environ_map.get("HOME") orelse init.environ_map.get("USERPROFILE");
+    @import("keys.zig").home = home;
     const ssh_config = if (home) |h| try std.fs.path.join(gpa, &.{ h, ".ssh", "config" }) else null;
     defer if (ssh_config) |p| gpa.free(p);
 
@@ -55,4 +56,5 @@ test {
     _ = @import("sshconfig.zig");
     _ = @import("proxy.zig");
     _ = @import("tunnel.zig");
+    _ = @import("keys.zig");
 }

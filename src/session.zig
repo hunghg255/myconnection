@@ -17,6 +17,7 @@ const FilesTab = @import("files_tab.zig").FilesTab;
 const MonitorTab = @import("monitor_tab.zig").MonitorTab;
 const Tunnel = @import("tunnel.zig").Tunnel;
 const wake = @import("wake.zig");
+const keys = @import("keys.zig");
 const Io = std.Io;
 
 pub const Phase = enum { connecting, ready, failed };
@@ -53,7 +54,10 @@ pub const Session = struct {
     user: []u8,
     start_dir: []u8,
     protocol: store_mod.Protocol,
+    /// The password, or with `auth` key the key's passphrase.
     password: []u8,
+    auth: store_mod.Auth,
+    key_path: []u8,
 
     phase: Phase = .connecting,
     mode: Mode = .terminal,
@@ -63,6 +67,8 @@ pub const Session = struct {
     failure: []const u8 = "",
     /// The password was what failed: ask for another.
     wants_password: bool = false,
+    /// It stopped only to ask for the key's passphrase: not a failure.
+    wants_passphrase: bool = false,
     title: ?[]u8 = null,
 
     thread: ?std.Thread = null,
@@ -103,6 +109,8 @@ pub const Session = struct {
             .start_dir = try gpa.dupe(u8, h.start_dir),
             .protocol = h.protocol,
             .password = try gpa.dupe(u8, password),
+            .auth = if (h.protocol == .ssh) h.auth else .password,
+            .key_path = try gpa.dupe(u8, h.key_path),
             .mode = if (h.protocol == .ssh) .terminal else .files,
         };
         s.startThread();
@@ -113,6 +121,7 @@ pub const Session = struct {
         s.phase = .connecting;
         s.failure = "";
         s.wants_password = false;
+        s.wants_passphrase = false;
         s.thread_done = false;
         s.thread_err = null;
         s.answer = null;
@@ -159,6 +168,7 @@ pub const Session = struct {
         s.gpa.free(s.host);
         s.gpa.free(s.user);
         s.gpa.free(s.start_dir);
+        s.gpa.free(s.key_path);
         if (s.title) |t| s.gpa.free(t);
         s.gpa.destroy(s);
     }
@@ -209,11 +219,16 @@ pub const Session = struct {
                 // The terminal's emulator, downloaded once on first use.
                 const lib = try terminal.download.fetch(s.gpa, s.io, "libghostty-vt");
                 s.gpa.free(lib);
+                var loaded: std.ArrayList(*ssh.Key) = .empty;
+                defer keys.free(s.gpa, &loaded);
+                if (s.auth == .key) try keys.load(s.gpa, s.io, s.key_path, s.password, &loaded);
                 out.* = try ssh.Conn.connect(s.gpa, s.io, .{
                     .host = s.host,
                     .port = s.port,
                     .user = s.user,
-                    .password = s.password,
+                    // With a key, the secret is its passphrase.
+                    .password = if (s.auth == .key) "" else s.password,
+                    .keys = loaded.items,
                     .verifier = .{ .ctx = s, .func = verifyHostKey },
                 });
                 shell.* = try TermTab.openShell(out.*.?);
@@ -302,7 +317,11 @@ pub const Session = struct {
     fn fail(s: *Session, err: anyerror) void {
         s.phase = .failed;
         s.failure = link_mod.describe(err);
-        s.wants_password = err == error.AuthFailed;
+        s.wants_password = switch (err) {
+            error.AuthFailed, error.KeyEncrypted, error.WrongPassphrase => true,
+            else => false,
+        };
+        s.wants_passphrase = err == error.KeyEncrypted;
     }
 
     fn begin(s: *Session) !void {

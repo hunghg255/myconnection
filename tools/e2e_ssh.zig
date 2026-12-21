@@ -124,6 +124,7 @@ pub fn main(init: std.process.Init) !void {
         say("ok   a refused host key: {s}", .{@errorName(err)});
     }
 
+    try keyLogin(x);
     try shell(x);
     try bigOutput(x, 2222, "plain");
     try bigOutput(x, 2331, "server rekeys each 1 MB");
@@ -133,6 +134,50 @@ pub fn main(init: std.process.Init) !void {
     try stalledHandshake(x);
     try fileProtocols(x);
     say("ALL PASSED", .{});
+}
+
+fn loadKey(x: Ctx, name: []const u8, passphrase: []const u8) !ssh.Key {
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "src/ssh/testkeys/{s}", .{name});
+    const text = try Dir.cwd().readFileAlloc(x.io, path, x.gpa, .limited(64 << 10));
+    defer x.gpa.free(text);
+    return ssh.userkey.parse(x.gpa, text, passphrase);
+}
+
+/// Public key login: each kind of key the test server has in its
+/// authorized_keys; a key it lacks, alone and then with the password after.
+fn keyLogin(x: Ctx) !void {
+    const authorized = [_]struct { name: []const u8, pass: []const u8 = "" }{
+        .{ .name = "k_ed" },
+        .{ .name = "k_ed_enc", .pass = "pass phrase" },
+        .{ .name = "k_ec" },
+        .{ .name = "k_rsa" },
+        .{ .name = "k_rsa_enc", .pass = "pw" },
+    };
+    for (authorized) |k| {
+        var key = try loadKey(x, k.name, k.pass);
+        defer key.wipe();
+        const conn = Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = "", .keys = &.{&key}, .verifier = .{ .func = accept } }) catch |err| {
+            say("FAIL key login with {s}: {s}", .{ k.name, @errorName(err) });
+            return err;
+        };
+        defer conn.destroy();
+        try expectEcho(x, conn);
+        say("ok   key login: {s}", .{k.name});
+    }
+    var stranger = try loadKey(x, "k_ec384", "");
+    defer stranger.wipe();
+    if (Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = "", .keys = &.{&stranger}, .verifier = .{ .func = accept } })) |c| {
+        c.destroy();
+        return error.StrangerKeyAccepted;
+    } else |err| {
+        if (err != error.KeyRefused) return err;
+        say("ok   a key the server lacks: {s}", .{@errorName(err)});
+    }
+    const conn = try Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = x.password, .keys = &.{&stranger}, .verifier = .{ .func = accept } });
+    defer conn.destroy();
+    try expectEcho(x, conn);
+    say("ok   a refused key, then the password", .{});
 }
 
 /// A terminal: a PTY, a shell, a resize, typed input.

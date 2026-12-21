@@ -9,10 +9,14 @@ pub const HostKeyInfo = conn.HostKeyInfo;
 pub const Negotiated = conn.Negotiated;
 pub const hostkey = @import("hostkey.zig");
 pub const wire = @import("wire.zig");
+pub const userkey = @import("userkey.zig");
+pub const Key = userkey.Key;
 
 test {
     _ = @import("wire.zig");
     _ = @import("cipher.zig");
     _ = @import("kex.zig");
     _ = @import("hostkey.zig");
+    _ = @import("userkey.zig");
+    _ = @import("userkey_der.zig");
 }

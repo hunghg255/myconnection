@@ -7,6 +7,7 @@ const store_mod = @import("store.zig");
 const Store = store_mod.Store;
 const Host = store_mod.Host;
 const settings = @import("settings.zig");
+const keys = @import("keys.zig");
 
 pub const Result = union(enum) {
     none,
@@ -18,6 +19,7 @@ const protocol_labels = [_][]const u8{ "SSH", "FTP", "SeaweedFS" };
 /// The usual port of each, in the order of the labels.
 const default_ports = [_][]const u8{ "22", "21", "8888" };
 const seaweedfs = @backingInt(store_mod.Protocol.seaweedfs);
+const auth_labels = [_][]const u8{ "Password", "Key" };
 
 pub const HostForm = struct {
     dialog: ui.OverlayState = .{},
@@ -31,6 +33,9 @@ pub const HostForm = struct {
     user: ui.TextBuffer = .{},
     password: ui.TextBuffer = .{},
     save_password: bool = true,
+    /// SSH: `store_mod.Auth`'s order.
+    auth: usize = 0,
+    key_path: ui.TextBuffer = .{},
     start_dir: ui.TextBuffer = .{},
     tags: ui.TextBuffer = .{},
     /// An index into `store_mod.label_colors`; null for none.
@@ -48,6 +53,8 @@ pub const HostForm = struct {
         f.user.set("root");
         f.password.set("");
         f.save_password = true;
+        f.auth = 0;
+        f.key_path.set("");
         f.start_dir.set("");
         f.tags.set("");
         f.color = null;
@@ -73,6 +80,8 @@ pub const HostForm = struct {
         f.user.set(h.user);
         f.password.set("");
         f.save_password = true;
+        f.auth = @backingInt(h.auth);
+        f.key_path.set(h.key_path);
         f.start_dir.set(h.start_dir);
         f.tags.set(h.tags);
         f.color = null;
@@ -133,8 +142,25 @@ pub const HostForm = struct {
         ui.end(c);
         const is_filer = f.protocol == seaweedfs;
         const e = field(c, if (is_filer) "User (optional)" else "User", &f.user, .{ .placeholder = if (is_filer) "" else "root" });
-        const g = field(c, if (is_filer) "Token or password (optional)" else "Password", &f.password, .{ .password = true, .placeholder = if (f.had_password) "Saved (leave empty to keep it)" else "" });
-        _ = ui.checkbox(c, "Save the password in the system's credential store", &f.save_password);
+        const with_key = f.protocol == 0 and f.auth == 1;
+        var key_submitted = false;
+        if (f.protocol == 0) {
+            ui.column(c, .{ .width = .fill, .gap = 3 });
+            ui.text(c, "Log in with", .{ .size = 11, .color = th.muted });
+            _ = ui.segmented(c, &auth_labels, &f.auth);
+            ui.end(c);
+        }
+        if (with_key) {
+            ui.row(c, .{ .width = .fill, .gap = 8, .align_items = .end });
+            ui.column(c, .{ .grow = 1, .width = .fill });
+            key_submitted = field(c, "Private key file", &f.key_path, .{ .placeholder = "Empty: the usual keys in ~/.ssh" }).submitted;
+            ui.end(c);
+            if (ui.button(c, "Browse…", .{ .size = 12, .icon = "folder" }).clicked) f.browse(gpa);
+            ui.end(c);
+            ui.text(c, "Ed25519, ECDSA or RSA, as ssh-keygen writes it (or a PEM .pem file). The server needs its .pub half in ~/.ssh/authorized_keys.", .{ .size = 11, .color = th.muted, .wrap = true });
+        }
+        const g = field(c, if (is_filer) "Token or password (optional)" else if (with_key) "Passphrase (if the key has one)" else "Password", &f.password, .{ .password = true, .placeholder = if (f.had_password) "Saved (leave empty to keep it)" else "" });
+        _ = ui.checkbox(c, if (with_key) "Save the passphrase in the system's credential store" else "Save the password in the system's credential store", &f.save_password);
         const h = field(c, "Name (optional)", &f.name, .{ .placeholder = "My VPS" });
         ui.row(c, .{ .width = .fill, .gap = 8 });
         ui.column(c, .{ .grow = 1, .width = .fill });
@@ -156,9 +182,27 @@ pub const HostForm = struct {
         const connect = ui.button(c, "Save and Connect", .{ .size = 12, .variant = .primary }).clicked;
         ui.end(c);
 
-        const enter = a.submitted or b.submitted or e.submitted or g.submitted or h.submitted or i.submitted or j.submitted or k.submitted;
+        const enter = key_submitted or a.submitted or b.submitted or e.submitted or g.submitted or h.submitted or i.submitted or j.submitted or k.submitted;
         if (!save and !connect and !enter) return .none;
         return f.commit(gpa, store, connect or enter);
+    }
+
+    /// The system's file panel, in ~/.ssh, for the key file.
+    fn browse(f: *HostForm, gpa: std.mem.Allocator) void {
+        var dir_buf: [1024]u8 = undefined;
+        const dir = if (keys.home) |h| std.fmt.bufPrint(&dir_buf, "{s}{c}.ssh", .{ h, std.fs.path.sep }) catch "" else "";
+        const chosen = myzig.dialog.open(gpa, .{ .title = "Choose a private key", .button = "Choose", .directory = dir, .show_hidden = true }) catch return;
+        const paths = chosen orelse return;
+        defer myzig.dialog.freePaths(gpa, paths);
+        if (paths.len == 0) return;
+        // Shown, and kept, as ~/... when under the home folder.
+        const p = paths[0];
+        if (keys.home) |h| if (h.len > 0 and p.len > h.len + 1 and std.mem.startsWith(u8, p, h) and (p[h.len] == '/' or p[h.len] == '\\')) {
+            var buf: [1024]u8 = undefined;
+            f.key_path.set(std.fmt.bufPrint(&buf, "~{s}", .{p[h.len..]}) catch p);
+            return;
+        };
+        f.key_path.set(p);
     }
 
     /// The label colors as swatches, and one for none.
@@ -213,8 +257,15 @@ pub const HostForm = struct {
             .start_dir = std.mem.trim(u8, f.start_dir.text(), " "),
             .tags = std.mem.trim(u8, f.tags.text(), " ,"),
             .color = if (f.color) |x| store_mod.label_colors[x] else "",
+            .auth = if (f.protocol == 0 and f.auth == 1) .key else .password,
+            .key_path = if (f.protocol == 0 and f.auth == 1) std.mem.trim(u8, f.key_path.text(), " ") else "",
         };
-        if (store.find(f.editing)) |old| h.last_used_ms = old.last_used_ms;
+        // A saved password isn't the key's passphrase, nor the other way.
+        var switched = false;
+        if (store.find(f.editing)) |old| {
+            h.last_used_ms = old.last_used_ms;
+            switched = old.auth != h.auth;
+        }
         const id = store.put(h) catch {
             f.problem = "Couldn't save the host.";
             return .none;
@@ -223,7 +274,7 @@ pub const HostForm = struct {
         var buf: [32]u8 = undefined;
         const account = h.secretAccount(&buf);
         _ = gpa;
-        if (!f.save_password) {
+        if (!f.save_password or (switched and f.password.text().len == 0)) {
             _ = myzig.secrets.delete(store_mod.secret_service, account) catch {};
         } else if (f.password.text().len > 0) {
             myzig.secrets.set(store.gpa, store_mod.secret_service, account, f.password.text()) catch {

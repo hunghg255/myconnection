@@ -6,6 +6,10 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
 - **Host đã lưu:** bấm một lần là vào, không phải nhập lại password. Password
   nằm trong kho bí mật của hệ thống (Windows Credential Manager), không nằm
   trong file cấu hình.
+- **Đăng nhập bằng SSH key:** Ed25519, ECDSA (P-256, P-384) và RSA 2048–4096
+  bit, file của `ssh-keygen` (có hoặc không passphrase) hoặc file PEM `.pem`.
+  Để trống đường dẫn thì app thử `id_ed25519`, `id_ecdsa`, `id_rsa` trong
+  `~/.ssh`, như lệnh `ssh`.
 - **Terminal SSH:** màu, phím, chuột, cuộn lại, đổi kích thước và chương trình
   toàn màn hình như `vim`, `htop` (dùng libghostty-vt của plugin `terminal`).
   Mỗi host có thể mở nhiều phiên.
@@ -48,6 +52,10 @@ lần đó cần có mạng.
 ## Dùng
 
 1. **New Host**: nhập địa chỉ, port, user, password rồi bấm **Save and Connect**.
+   Đăng nhập bằng key: ở **Log in with** chọn **Key**, chọn file bằng
+   **Browse…** (hoặc để trống để dùng key mặc định trong `~/.ssh`). Ô
+   **Passphrase** chỉ cần khi key có passphrase; để trống thì lần kết nối đầu app
+   sẽ hỏi. Server cần có nửa public (file `.pub`) trong `~/.ssh/authorized_keys`.
 2. Lần đầu vào một server, app hiện fingerprint của host key để bạn xác nhận.
    Từ đó về sau chỉ cần bấm vào host.
 3. Tab **Terminal** là shell, tab **Files** là truyền file. Chọn file (Ctrl/Shift
@@ -69,8 +77,8 @@ lần đó cần có mạng.
 9. **Snippets** trên thanh terminal: thêm lệnh (tên + lệnh), bấm để gõ lệnh đó
    kèm Enter vào shell.
 10. **Import from SSH Config** (ở màn hình trống hoặc trong palette) thêm các host
-   chưa có từ `~/.ssh/config` vào nhóm "SSH config"; password được hỏi ở lần
-   kết nối đầu. Form host có thêm **Tags** và **Label color**.
+   chưa có từ `~/.ssh/config` vào nhóm "SSH config". Host có `IdentityFile`
+   đăng nhập bằng key đó; các host khác hỏi password ở lần kết nối đầu. Form host có thêm **Tags** và **Label color**.
 11. Nút hình tròn nửa đen nửa trắng cạnh **New Host** (hoặc `Ctrl+,`) mở **Settings**:
    sáng/tối, màu nhấn và bảng màu terminal. Chọn là áp dụng ngay và được lưu lại.
 
@@ -83,6 +91,9 @@ Danh sách host nằm ở `%APPDATA%\myconnection\hosts.json`.
 - **SeaweedFS qua `http://`** cũng không mã hoá: file và token đi dạng rõ, app có
   cảnh báo. Ngoài mạng nội bộ nên dùng `https://` hoặc VPN. Xoá một file không
   còn trên filer được coi là xong, giống `rm -f`.
+- **SSH key:** app chỉ đọc file private key lúc kết nối, giải mã trong bộ nhớ và
+  xoá ngay sau khi đăng nhập xong. Passphrase (nếu chọn lưu) nằm trong kho bí
+  mật của hệ thống như password.
 - **FTP không mã hoá:** password và file đi dạng rõ, app có cảnh báo. Nên dùng
   SFTP nếu server hỗ trợ.
 - Tải về ghi ra file `.part`, xong mới đổi tên, nên lỗi giữa chừng không làm hỏng
@@ -95,8 +106,9 @@ Danh sách host nằm ở `%APPDATA%\myconnection\hosts.json`.
 
 ## Chưa có
 
-- Đăng nhập bằng SSH key, SSH agent (hiện chỉ có password và
-  keyboard-interactive).
+- SSH agent (Pageant, `ssh-agent`), file PuTTY `.ppk` (chuyển bằng PuTTYgen:
+  Conversions → Export OpenSSH key), file PEM có mã hoá, key FIDO (`-sk`) và
+  certificate.
 - FTPS, jump host. Rule forwarding không đọc từ `~/.ssh/config`.
 - Thuật toán cũ dùng SHA-1 (`ssh-rsa`), và host key RSA trên 4096 bit.
 
