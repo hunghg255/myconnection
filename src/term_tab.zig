@@ -10,6 +10,54 @@ const wake = @import("wake.zig");
 const settings = @import("settings.zig");
 const threads = @import("threads.zig");
 
+/// Typing into one terminal goes to others too: what the leader's writer
+/// sends, it hands to each member as if typed there. The main thread sets
+/// it; writers read it. A member's own typing isn't passed on.
+pub const Broadcast = struct {
+    lock: std.Io.Mutex = .init,
+    leader: ?*TermTab = null,
+    members: [max]*TermTab = undefined,
+    len: usize = 0,
+
+    pub const max = 32;
+
+    /// Makes `leader`'s typing go to `members` too; null stops it.
+    pub fn set(b: *Broadcast, io: std.Io, leader: ?*TermTab, members: []const *TermTab) void {
+        b.lock.lockUncancelable(io);
+        defer b.lock.unlock(io);
+        b.leader = leader;
+        b.len = 0;
+        if (leader == null) return;
+        for (members) |m| {
+            if (m == leader.? or b.len == max) continue;
+            b.members[b.len] = m;
+            b.len += 1;
+        }
+    }
+
+    fn drop(b: *Broadcast, io: std.Io, t: *TermTab) void {
+        b.lock.lockUncancelable(io);
+        defer b.lock.unlock(io);
+        if (b.leader == t) b.leader = null;
+        var i: usize = 0;
+        while (i < b.len) {
+            if (b.members[i] == t) {
+                b.members[i] = b.members[b.len - 1];
+                b.len -= 1;
+            } else i += 1;
+        }
+    }
+
+    fn pass(b: *Broadcast, io: std.Io, from: *TermTab, bytes: []const u8) void {
+        b.lock.lockUncancelable(io);
+        defer b.lock.unlock(io);
+        if (b.leader != from) return;
+        for (b.members[0..b.len]) |m| m.term.send(bytes);
+    }
+};
+
+pub var broadcast: Broadcast = .{};
+
 pub const TermTab = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -69,6 +117,7 @@ pub const TermTab = struct {
     /// Ends and frees it. The connection must have been shut down, or the
     /// threads wait on it.
     pub fn destroy(self: *TermTab) void {
+        broadcast.drop(self.io, self);
         self.ch.shutdownRead();
         const t = self.term;
         t.qlock.lockUncancelable(t.io);
@@ -115,6 +164,7 @@ pub const TermTab = struct {
             const size = self.resize;
             self.resize = null;
             t.qlock.unlock(t.io);
+            if (chunk.items.len > 0) broadcast.pass(self.io, self, chunk.items);
             if (!broken) {
                 if (size) |s| self.ch.windowChange(s[0], s[1], s[0] *| s[2], s[1] *| s[3]) catch {
                     broken = true;
@@ -129,7 +179,12 @@ pub const TermTab = struct {
 
     /// Fills its parent. Main thread.
     pub fn view(self: *TermTab, c: *ui.Context) void {
-        terminal.view(c, self.term, .{ .autofocus = true });
+        self.viewWith(c, true);
+    }
+
+    /// With `autofocus`, it takes the keyboard when nothing has it.
+    pub fn viewWith(self: *TermTab, c: *ui.Context, autofocus: bool) void {
+        terminal.view(c, self.term, .{ .autofocus = autofocus });
         const size = self.term.size;
         if (!std.mem.eql(u16, &size, &self.sent_size)) {
             self.sent_size = size;
@@ -139,6 +194,11 @@ pub const TermTab = struct {
             t.qcond.signal(t.io);
             t.qlock.unlock(t.io);
         }
+    }
+
+    /// It has the keyboard: as of its last frame.
+    pub fn focused(self: *const TermTab) bool {
+        return self.term.view_state.focused;
     }
 
     /// Types `bytes` into the shell, as if from the keyboard. Main thread.

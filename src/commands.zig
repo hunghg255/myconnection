@@ -15,6 +15,9 @@ pub const Action = union(enum) {
     close_tab,
     reconnect,
     key_setup,
+    split,
+    grid,
+    broadcast,
     mode: Mode,
     connect: u64,
     new_session: u64,
@@ -47,6 +50,17 @@ pub fn view(a: *App, c: *ui.Context) ?Action {
         add(al, &items, &actions, .{ .title = "Set Up Key Login…", .group = "Tab", .keywords = "ssh-keygen ssh-copy-id authorized_keys public key passwordless", .icon = "wand.and.stars" }, .key_setup);
         add(al, &items, &actions, .{ .title = "Add Tunnel…", .group = "Tab", .keywords = "port forwarding forward socks proxy local remote dynamic", .icon = "plus" }, .add_tunnel);
     };
+    if (s) |cur| if (cur.protocol == .ssh) {
+        add(al, &items, &actions, .{ .title = "Split: Another Terminal on This Server", .group = "Tab", .keywords = "duplicate side by side pane", .icon = "rectangle.split.2x1" }, .split);
+    };
+    var ssh_tabs: usize = 0;
+    for (a.sessions.items) |x| {
+        if (x.protocol == .ssh) ssh_tabs += 1;
+    }
+    if (ssh_tabs >= 2) {
+        add(al, &items, &actions, .{ .title = if (a.grid) "Show One Tab" else "Show Terminals Side by Side", .group = "Tab", .keywords = "grid split panes tile", .icon = "square.grid.2x2" }, .grid);
+        add(al, &items, &actions, .{ .title = if (a.broadcasting) "Stop Broadcast" else "Broadcast Typing to All Terminals", .group = "Tab", .keywords = "sync input multiple servers cluster", .icon = "text.cursor" }, .broadcast);
+    }
     if (s) |cur| {
         if (cur.phase == .failed or cur.ended()) add(al, &items, &actions, .{ .title = "Reconnect", .group = "Tab", .icon = "arrow.clockwise" }, .reconnect);
         add(al, &items, &actions, .{ .title = "Close Tab", .group = "Tab", .icon = "xmark", .shortcut = "Ctrl+Shift+W" }, .close_tab);

@@ -22,6 +22,11 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
   tự kết nối lại (chờ 1, 2, 4… tối đa 30 giây giữa các lần), có nút **Stop** /
   **Reconnect Now**. Gõ `exit` thì không tự nối lại; đang có file chưa lưu trong
   editor cũng không (để không mất bản sửa). Tắt trong Settings → Connection.
+- **Chia màn hình + gõ đồng thời:** nút lưới ở góc phải thanh tab (hoặc
+  palette → *Show Terminals Side by Side*) xếp terminal của mọi tab SSH cạnh
+  nhau; *Split: Another Terminal on This Server* mở thêm một phiên tới server
+  đang xem. **Broadcast** gửi những gì gõ (kể cả snippet) vào mọi terminal; bỏ
+  dấu **Broadcast** ở ô nào thì ô đó không nhận.
 - **Jump host (`ssh -J`):** vào server nằm sau bastion. Chọn bastion (một host
   SSH đã lưu) ở ô **Jump host** trong form; terminal, file, monitor và tunnel
   đều đi qua nó. Import từ `~/.ssh/config` đọc cả `ProxyJump` (một chặng).

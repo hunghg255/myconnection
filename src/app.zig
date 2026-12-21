@@ -11,6 +11,7 @@ const Session = session_mod.Session;
 const form = @import("host_form.zig");
 const wake = @import("wake.zig");
 const settings = @import("settings.zig");
+const term_tab = @import("term_tab.zig");
 const commands = @import("commands.zig");
 const snippets_mod = @import("snippets.zig");
 const sshconfig = @import("sshconfig.zig");
@@ -30,6 +31,10 @@ pub const App = struct {
     closing: std.ArrayList(*Session) = .empty,
     next_session: u64 = 1,
     active: usize = 0,
+    /// The SSH tabs' terminals side by side.
+    grid: bool = false,
+    /// In the grid, typing goes to every terminal that takes it.
+    broadcasting: bool = false,
     search: ui.TextBuffer = .{},
     form: form.HostForm = .{},
     prompt: form.PasswordPrompt = .{},
@@ -257,6 +262,7 @@ pub const App = struct {
             }
         }
         a.reap();
+        a.updateBroadcast();
         tunnels_view.TunnelsView.autoStart(&a.store, a.sessions.items);
 
         if (c.shortcut(.{ .key = 'w', .ctrl = true, .shift = true }) and a.sessions.items.len > 0) a.requestClose(@min(a.active, a.sessions.items.len - 1));
@@ -274,7 +280,7 @@ pub const App = struct {
             a.emptyView(c);
         } else {
             a.tabStrip(c);
-            if (a.sessions.items.len > 0) a.sessionView(c, a.sessions.items[@min(a.active, a.sessions.items.len - 1)]);
+            if (a.showsGrid()) a.gridView(c) else if (a.sessions.items.len > 0) a.sessionView(c, a.sessions.items[@min(a.active, a.sessions.items.len - 1)]);
         }
         ui.end(c);
         ui.end(c);
@@ -333,6 +339,12 @@ pub const App = struct {
             },
             .connect => |id| if (a.store.find(id)) |h| a.clickHost(h.*),
             .new_session => |id| if (a.store.find(id)) |h| a.openHost(h.*),
+            .split => if (a.activeSession()) |cur| if (a.store.find(cur.host_id)) |h| {
+                a.openHost(h.*);
+                a.grid = true;
+            },
+            .grid => a.toggleGrid(),
+            .broadcast => a.toggleBroadcast(),
             .tab => |i| if (i < a.sessions.items.len) a.show(i),
             .snippet => |i| a.typeSnippet(i),
         }
@@ -557,6 +569,183 @@ pub const App = struct {
             if (it.clicked and close == null) a.show(i);
         }
         if (close) |i| a.requestClose(i);
+        if (a.sshTabs() >= 2) {
+            ui.spacer(c);
+            const g = ui.button(c, "", .{ .icon = "square.grid.2x2", .size = 11, .variant = if (a.grid) .primary else .ghost });
+            ui.tooltip(c, g, if (a.grid) "Show one tab" else "Show the terminals side by side");
+            if (g.clicked) a.toggleGrid();
+        }
+    }
+
+    fn sshTabs(a: *const App) usize {
+        var n: usize = 0;
+        for (a.sessions.items) |s| {
+            if (s.protocol == .ssh) n += 1;
+        }
+        return n;
+    }
+
+    fn showsGrid(a: *const App) bool {
+        return a.grid and a.sshTabs() >= 2;
+    }
+
+    pub fn toggleGrid(a: *App) void {
+        a.grid = !a.grid;
+        if (!a.grid) a.broadcasting = false;
+        if (a.activeSession()) |s| s.want_focus = true;
+    }
+
+    pub fn toggleBroadcast(a: *App) void {
+        if (!a.showsGrid()) {
+            a.grid = true;
+            a.broadcasting = true;
+        } else a.broadcasting = !a.broadcasting;
+        if (a.activeSession()) |s| s.want_focus = true;
+    }
+
+    /// A terminal that can be typed into.
+    fn typable(s: *Session) ?*term_tab.TermTab {
+        if (s.protocol != .ssh or s.phase != .ready or s.ended()) return null;
+        return s.term;
+    }
+
+    /// The terminals that take what's typed into the active one, this frame.
+    fn broadcastTargets(a: *App, out: []*term_tab.TermTab) usize {
+        var n: usize = 0;
+        for (a.sessions.items) |s| {
+            if (s.broadcast_skip or n == out.len) continue;
+            if (typable(s)) |t| {
+                out[n] = t;
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    fn updateBroadcast(a: *App) void {
+        if (a.broadcasting and !a.showsGrid()) a.broadcasting = false;
+        const leader = if (a.broadcasting) if (a.activeSession()) |s| typable(s) else null else null;
+        var buf: [term_tab.Broadcast.max]*term_tab.TermTab = undefined;
+        const n = if (leader != null) a.broadcastTargets(&buf) else 0;
+        term_tab.broadcast.set(a.io, leader, buf[0..n]);
+    }
+
+    /// Every SSH tab's terminal, in a grid. The active one has the keyboard.
+    fn gridView(a: *App, c: *ui.Context) void {
+        const th = c.theme;
+        var idx: [64]usize = undefined;
+        var n: usize = 0;
+        for (a.sessions.items, 0..) |s, i| {
+            if (s.protocol == .ssh and n < idx.len) {
+                idx[n] = i;
+                n += 1;
+            }
+        }
+        const cols: usize = if (n <= 3) n else if (n <= 4) 2 else if (n <= 9) 3 else 4;
+        const rows = (n + cols - 1) / cols;
+        ui.row(c, .{ .width = .fill, .padding = .xy(8, 5), .gap = 8, .align_items = .center, .background = if (a.broadcasting) th.warning.alpha(0.15) else null });
+        if (a.broadcasting) {
+            var buf: [term_tab.Broadcast.max]*term_tab.TermTab = undefined;
+            const got = a.broadcastTargets(&buf);
+            const lead = if (a.activeSession()) |cur| typable(cur) else null;
+            var to: usize = if (lead != null) 1 else 0;
+            for (buf[0..got]) |t| {
+                if (t != lead) to += 1;
+            }
+            ui.icon(c, "text.cursor", .{ .size = 12, .color = th.warning });
+            ui.text(c, c.print("Broadcast: typing goes to {d} of {d} terminals", .{ to, n }), .{ .size = 12, .weight = .medium });
+        } else {
+            ui.text(c, c.print("{d} terminals", .{n}), .{ .size = 12, .color = th.muted });
+        }
+        ui.spacer(c);
+        if (a.activeSession()) |cur| if (typable(cur) != null) {
+            if (a.snippets.button(c, &a.store, true)) |i| a.typeSnippet(i);
+        };
+        if (ui.button(c, if (a.broadcasting) "Stop Broadcast" else "Broadcast", .{ .size = 11, .icon = "text.cursor", .variant = if (a.broadcasting) .primary else .secondary }).clicked) a.toggleBroadcast();
+        if (ui.button(c, "One Tab", .{ .size = 11, .variant = .ghost }).clicked) a.toggleGrid();
+        ui.end(c);
+
+        ui.column(c, .{ .width = .fill, .grow = 1, .gap = 4, .padding = .all(4), .clip = true });
+        defer ui.end(c);
+        var k: usize = 0;
+        for (0..rows) |_| {
+            ui.row(c, .{ .width = .fill, .grow = 1, .gap = 4, .align_items = .stretch });
+            defer ui.end(c);
+            for (0..cols) |_| {
+                if (k >= n) {
+                    _ = c.leaf(.{ .width = .fill, .grow = 1 }, .none, null);
+                    continue;
+                }
+                const i = idx[k];
+                k += 1;
+                a.gridPane(c, i);
+            }
+        }
+    }
+
+    fn gridPane(a: *App, c: *ui.Context, i: usize) void {
+        const th = c.theme;
+        const s = a.sessions.items[i];
+        const is_active = a.active == i;
+        ui.keyed(c, s.id);
+        ui.column(c, .{ .width = .fill, .grow = 1, .radius = 6, .clip = true, .border = if (is_active) th.accent else th.border, .background = th.background });
+        defer ui.end(c);
+        ui.row(c, .{ .width = .fill, .padding = .xy(8, 3), .gap = 6, .align_items = .center, .background = th.surface });
+        if (a.store.find(s.host_id)) |h| if (settings.labelColor(h.color)) |lc| {
+            _ = c.leaf(.{ .width = .{ .px = 3 }, .height = .{ .px = 12 }, .radius = 2, .background = lc }, .none, null);
+        };
+        ui.text(c, s.tabTitle(), .{ .size = 11, .weight = if (is_active) .semibold else .regular, .color = if (is_active) th.text else th.muted });
+        if (s.title) |t| if (s.phase == .ready) ui.text(c, t, .{ .size = 10, .color = th.muted });
+        ui.spacer(c);
+        if (a.broadcasting and typable(s) != null) {
+            var takes = !s.broadcast_skip;
+            if (ui.checkbox(c, "Broadcast", &takes)) {
+                s.broadcast_skip = !takes;
+                // The keyboard goes back to where it was typing.
+                if (a.activeSession()) |cur| cur.want_focus = true;
+            }
+        }
+        const open = ui.button(c, "", .{ .icon = "arrow.up.left.and.arrow.down.right", .size = 9, .variant = .ghost });
+        ui.tooltip(c, open, "Show this tab alone");
+        if (open.clicked) {
+            a.grid = false;
+            a.broadcasting = false;
+            a.show(i);
+        }
+        ui.end(c);
+        ui.column(c, .{ .width = .fill, .grow = 1, .clip = true, .align_items = .center, .justify = .center, .gap = 8 });
+        defer ui.end(c);
+        if (s.phase == .ready) if (s.term) |t| {
+            if (is_active and s.want_focus and !a.anyDialogOpen()) {
+                c.focus = 0;
+                s.want_focus = false;
+            }
+            t.viewWith(c, is_active);
+            if (t.focused() and !is_active) a.active = i;
+            if (s.ended()) {
+                ui.row(c, .{ .gap = 6, .padding = .all(4), .align_items = .center });
+                ui.text(c, if (s.retry_at != null) "Reconnecting…" else "Disconnected", .{ .size = 11, .color = th.muted });
+                if (ui.button(c, "Reconnect", .{ .size = 10, .icon = "arrow.clockwise" }).clicked) {
+                    a.releaseKeySetup(s);
+                    s.reconnect(null);
+                }
+                ui.end(c);
+            }
+            return;
+        };
+        switch (s.phase) {
+            .connecting => {
+                ui.spinner(c, .{ .size = 16 });
+                ui.text(c, c.print("Connecting to {s}…", .{s.address}), .{ .size = 12, .color = th.muted });
+            },
+            else => {
+                ui.text(c, if (s.retry_at != null) "Lost the connection; trying again…" else s.failure, .{ .size = 12, .color = th.muted, .wrap = true });
+                if (ui.button(c, "Open Tab", .{ .size = 11 }).clicked) {
+                    a.grid = false;
+                    a.show(i);
+                }
+            },
+        }
     }
 
     fn sessionView(a: *App, c: *ui.Context, s: *Session) void {

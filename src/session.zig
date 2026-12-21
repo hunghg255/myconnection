@@ -184,6 +184,8 @@ pub const Session = struct {
     retrying: bool = false,
     /// The user stopped them, until they reconnect themselves.
     retry_off: bool = false,
+    /// Left out of the grid's broadcast.
+    broadcast_skip: bool = false,
 
     term: ?*TermTab = null,
     files_tab: ?*FilesTab = null,
