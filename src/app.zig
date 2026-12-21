@@ -15,6 +15,7 @@ const commands = @import("commands.zig");
 const snippets_mod = @import("snippets.zig");
 const sshconfig = @import("sshconfig.zig");
 const tunnels_view = @import("tunnels_view.zig");
+const keysetup = @import("keysetup.zig");
 
 pub const App = struct {
     gpa: std.mem.Allocator,
@@ -44,10 +45,12 @@ pub const App = struct {
     palette: ui.CommandState = .{},
     snippets: snippets_mod.SnippetsView = .{},
     tunnels: tunnels_view.TunnelsView = .{},
+    key_setup: keysetup.KeySetup = .{},
     /// `~/.ssh/config`, for Import; null when there's no home.
     ssh_config_path: ?[]const u8 = null,
 
     pub fn deinit(a: *App) void {
+        a.releaseKeySetup(null);
         var stuck = false;
         for (a.sessions.items) |s| {
             if (s.stillConnecting()) {
@@ -142,7 +145,28 @@ pub const App = struct {
         }
     }
 
+    /// Key setup works over a tab's connection: before that goes, its work
+    /// ends (it fails, the connection being shut). All tabs when null.
+    fn releaseKeySetup(a: *App, session: ?*Session) void {
+        if (a.key_setup.thread == null) return;
+        for (a.sessions.items) |s| {
+            if (session != null and s != session.?) continue;
+            if (!a.key_setup.busyWith(s.id)) continue;
+            if (s.conn) |conn| conn.shutdown();
+            a.key_setup.join();
+            a.key_setup.busy = false;
+        }
+    }
+
+    /// Opens key setup for a host's connected tab, the active one first.
+    fn setUpKeyLogin(a: *App, host_id: u64) void {
+        if (a.activeSession()) |s| if (s.host_id == host_id and s.phase == .ready and !s.ended()) return a.key_setup.start(s);
+        for (a.sessions.items) |s| if (s.host_id == host_id and s.phase == .ready and !s.ended() and s.protocol == .ssh) return a.key_setup.start(s);
+        _ = a.toasts.add(.{ .title = "Connect first", .description = "Key login is set up over an open connection: connect to the host with its password, then try again.", .kind = .info });
+    }
+
     fn closeTab(a: *App, i: usize) void {
+        a.releaseKeySetup(a.sessions.items[i]);
         const s = a.sessions.orderedRemove(i);
         if (a.active >= a.sessions.items.len) a.active = a.sessions.items.len -| 1;
         if (s.stillConnecting()) {
@@ -212,6 +236,7 @@ pub const App = struct {
         a.settings.view(c, &a.store, a.platform);
         a.snippets.view(c, &a.store);
         a.tunnels.dialogs(c, &a.store, a.sessions.items);
+        a.key_setup.view(c, a.gpa, &a.store, a.sessions.items);
         if (commands.view(a, c)) |act| a.run(act);
         _ = ui.toasts(c, &a.toasts);
     }
@@ -235,7 +260,11 @@ pub const App = struct {
                 a.tunnels.startNew(s.host_id, s.id);
             },
             .close_tab => if (a.sessions.items.len > 0) a.closeTab(@min(a.active, a.sessions.items.len - 1)),
-            .reconnect => if (a.activeSession()) |s| s.reconnect(null),
+            .reconnect => if (a.activeSession()) |s| {
+                a.releaseKeySetup(s);
+                s.reconnect(null);
+            },
+            .key_setup => if (a.activeSession()) |s| a.setUpKeyLogin(s.host_id),
             .mode => |m| if (a.activeSession()) |s| {
                 s.mode = m;
                 s.want_focus = true;
@@ -401,6 +430,7 @@ pub const App = struct {
             defer m.end();
             if (m.item("Connect", .{})) a.clickHost(h);
             if (m.item("New Session", .{})) a.openHost(h);
+            if (h.protocol == .ssh and m.item("Set Up Key Login…", .{ .icon = "wand.and.stars" })) a.setUpKeyLogin(h.id);
             m.separator();
             if (m.item("Edit…", .{ .icon = "pencil" })) a.form.startEdit(a.gpa, h);
             if (m.item("Duplicate", .{ .icon = "doc.on.doc" })) {
@@ -520,7 +550,7 @@ pub const App = struct {
 
     fn anyDialogOpen(a: *const App) bool {
         return a.form.dialog.open or a.prompt.dialog.open or a.delete_alert.open or a.key_alert.open or
-            a.palette.overlay.open or a.tunnels.anyOpen() or a.snippets.dialog.open or a.snippets.list.open or a.settings.dialog.open;
+            a.palette.overlay.open or a.tunnels.anyOpen() or a.key_setup.dialog.open or a.snippets.dialog.open or a.snippets.list.open or a.settings.dialog.open;
     }
 
     fn failedView(a: *App, c: *ui.Context, s: *Session) void {

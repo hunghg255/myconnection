@@ -16,6 +16,11 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
 - **Jump host (`ssh -J`):** vào server nằm sau bastion. Chọn bastion (một host
   SSH đã lưu) ở ô **Jump host** trong form; terminal, file, monitor và tunnel
   đều đi qua nó. Import từ `~/.ssh/config` đọc cả `ProxyJump` (một chặng).
+- **Chuyển sang đăng nhập bằng key (như `ssh-copy-id`):** khi đang kết nối bằng
+  mật khẩu, chuột phải host → **Set Up Key Login…** (hoặc từ command palette).
+  App tạo key Ed25519 mới trong `~/.ssh` (hoặc dùng key bạn có), thêm nửa public
+  vào `~/.ssh/authorized_keys` trên server, thử đăng nhập lại bằng key, rồi lưu
+  host sang chế độ Key file.
 - **Terminal SSH:** màu, phím, chuột, cuộn lại, đổi kích thước và chương trình
   toàn màn hình như `vim`, `htop` (dùng libghostty-vt của plugin `terminal`).
   Mỗi host có thể mở nhiều phiên.

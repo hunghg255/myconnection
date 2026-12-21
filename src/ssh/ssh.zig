@@ -13,6 +13,7 @@ pub const userkey = @import("userkey.zig");
 pub const Key = userkey.Key;
 pub const Identity = userkey.Identity;
 pub const agent = @import("agent.zig");
+pub const keygen = @import("keygen.zig");
 
 test {
     _ = @import("wire.zig");
@@ -22,4 +23,5 @@ test {
     _ = @import("userkey.zig");
     _ = @import("userkey_der.zig");
     _ = @import("agent.zig");
+    _ = @import("keygen.zig");
 }

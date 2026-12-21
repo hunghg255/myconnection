@@ -14,6 +14,7 @@ pub const Action = union(enum) {
     add_tunnel,
     close_tab,
     reconnect,
+    key_setup,
     mode: Mode,
     connect: u64,
     new_session: u64,
@@ -43,6 +44,7 @@ pub fn view(a: *App, c: *ui.Context) ?Action {
         add(al, &items, &actions, .{ .title = "Show Files", .group = "Tab", .keywords = "sftp upload download", .icon = "folder", .disabled = cur.mode == .files }, .{ .mode = .files });
         add(al, &items, &actions, .{ .title = "Show Monitor", .group = "Tab", .keywords = "cpu memory disk network resources stats", .icon = "waveform.path.ecg", .disabled = cur.mode == .monitor }, .{ .mode = .monitor });
         add(al, &items, &actions, .{ .title = "Show Tunnels", .group = "Tab", .keywords = "port forwarding forward socks proxy -L -R -D", .icon = "arrow.triangle.branch", .disabled = cur.mode == .tunnels }, .{ .mode = .tunnels });
+        add(al, &items, &actions, .{ .title = "Set Up Key Login…", .group = "Tab", .keywords = "ssh-keygen ssh-copy-id authorized_keys public key passwordless", .icon = "wand.and.stars" }, .key_setup);
         add(al, &items, &actions, .{ .title = "Add Tunnel…", .group = "Tab", .keywords = "port forwarding forward socks proxy local remote dynamic", .icon = "plus" }, .add_tunnel);
     };
     if (s) |cur| {
