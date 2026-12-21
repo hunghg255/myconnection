@@ -13,6 +13,7 @@ pub const Action = union(enum) {
     import_putty,
     backup,
     restore,
+    find,
     import_mobaxterm,
     snippets,
     add_tunnel,
@@ -92,6 +93,7 @@ pub fn view(a: *App, c: *ui.Context) ?Action {
         add(al, &items, &actions, .{ .title = c.print("Run {s}", .{sn.name}), .group = "Snippets", .keywords = sn.command, .icon = "chevron.left.forwardslash.chevron.right", .disabled = !can_type }, .{ .snippet = i });
     }
     add(al, &items, &actions, .{ .title = "Manage Snippets…", .group = "Snippets", .keywords = "commands saved", .icon = "list.bullet" }, .snippets);
+    add(al, &items, &actions, .{ .title = "Find in Terminal", .group = "Terminal", .keywords = "search scrollback grep", .icon = "magnifyingglass", .shortcut = "Ctrl+Shift+F" }, .find);
     add(al, &items, &actions, .{ .title = "Back Up Hosts…", .group = "App", .keywords = "backup export save file passwords", .icon = "internaldrive" }, .backup);
     add(al, &items, &actions, .{ .title = "Restore from a Backup…", .group = "App", .keywords = "backup import restore load file", .icon = "internaldrive" }, .restore);
     add(al, &items, &actions, .{ .title = "Settings", .group = "App", .keywords = "preferences theme dark light colors", .icon = "circle.lefthalf.filled", .shortcut = "Ctrl+," }, .settings);

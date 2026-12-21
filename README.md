@@ -33,6 +33,9 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
   file `.reg` export từ regedit (`HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions`).
   *Import from MobaXterm…* đọc `MobaXterm.ini` hoặc file `.mxtsessions`, giữ
   thư mục bookmark làm group. Chỉ lấy session SSH; mật khẩu không import, key `.ppk` dùng được luôn.
+- **Tìm trong terminal:** Ctrl+Shift+F mở ô tìm trên terminal đang dùng (cả
+  ô trong lưới): tìm trong màn hình và scrollback, không phân biệt hoa thường
+  (ASCII). Return đi tới kết quả cũ hơn, Shift+Return mới hơn, Escape đóng.
 - **Backup / khôi phục:** Settings → Backup → **Back Up…** ghi host, snippet,
   rule forwarding, host key đã tin và (tuỳ chọn) mật khẩu, secret 2FA vào một
   file `.mycbackup` khoá bằng passphrase (Argon2id + XChaCha20-Poly1305, quyền

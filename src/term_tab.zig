@@ -74,6 +74,7 @@ pub const TermTab = struct {
     resize: ?[4]u16 = null,
     /// The settings' terminal colors in use: as `create` set them.
     colors: usize = 0,
+    search: @import("term_search.zig").Search = .{},
 
     /// Opens a channel with a shell. Blocks on the network: not the main thread.
     pub fn openShell(conn: *ssh.Conn) !*ssh.Channel {
@@ -128,6 +129,7 @@ pub const TermTab = struct {
         if (self.writer) |th| th.join();
         self.ch.close();
         t.destroy();
+        self.search.deinit(self.gpa);
         self.gpa.destroy(self);
     }
 
@@ -184,6 +186,12 @@ pub const TermTab = struct {
 
     /// With `autofocus`, it takes the keyboard when nothing has it.
     pub fn viewWith(self: *TermTab, c: *ui.Context, autofocus: bool) void {
+        ui.column(c, .{ .width = .fill, .height = .fill, .grow = 1, .clip = true });
+        defer ui.end(c);
+        const searching = self.search.open;
+        if (searching) self.search.view(c, self.gpa, self.term);
+        // The terminal takes the keyboard back once the search closes.
+        if (searching and !self.search.open) c.focus = 0;
         terminal.view(c, self.term, .{ .autofocus = autofocus });
         const size = self.term.size;
         if (!std.mem.eql(u16, &size, &self.sent_size)) {
@@ -194,6 +202,11 @@ pub const TermTab = struct {
             t.qcond.signal(t.io);
             t.qlock.unlock(t.io);
         }
+    }
+
+    /// Opens its find bar, or moves the keyboard to it.
+    pub fn find(self: *TermTab) void {
+        self.search.show();
     }
 
     /// It has the keyboard: as of its last frame.

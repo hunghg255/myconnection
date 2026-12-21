@@ -271,6 +271,7 @@ pub const App = struct {
         if (c.shortcut(.{ .key = 'w', .ctrl = true, .shift = true }) and a.sessions.items.len > 0) a.requestClose(@min(a.active, a.sessions.items.len - 1));
         if (c.shortcut(.{ .key = ',', .ctrl = true })) a.settings.show();
         if (c.shortcut(.{ .key = 'p', .ctrl = true, .shift = true })) a.palette.toggle();
+        if (c.shortcut(.{ .key = 'f', .ctrl = true, .shift = true })) a.findInTerminal();
         for (0..9) |i| {
             if (c.shortcut(.{ .key = @intCast('1' + i), .ctrl = true }) and i < a.sessions.items.len) a.show(i);
         }
@@ -327,6 +328,7 @@ pub const App = struct {
             .import_ssh_config => a.importSshConfig(),
             .import_putty => a.importPutty(),
             .backup => a.settings.backup.startSave(),
+            .find => a.findInTerminal(),
             .restore => a.settings.backup.startRestore(),
             .import_mobaxterm => a.importMobaXterm(),
             .snippets => a.snippets.show(),
@@ -658,6 +660,15 @@ pub const App = struct {
 
     fn showsGrid(a: *const App) bool {
         return a.grid and a.sshTabs() >= 2;
+    }
+
+    /// The find bar of the terminal in front: the focused grid pane's, or
+    /// the active tab's.
+    fn findInTerminal(a: *App) void {
+        const s = a.activeSession() orelse return;
+        const t = s.term orelse return;
+        if (!a.showsGrid()) s.mode = .terminal;
+        t.find();
     }
 
     pub fn toggleGrid(a: *App) void {
