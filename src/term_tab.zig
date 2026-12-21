@@ -141,6 +141,20 @@ pub const TermTab = struct {
         self.term.send(bytes);
     }
 
+    /// The folder the shell says it's in, into `buf`: what it reported with
+    /// OSC 7, or else the folder in the title Debian's and Ubuntu's bash set
+    /// ("user@host: ~/dir"). A leading `~` is left for the caller.
+    pub fn folder(self: *TermTab, buf: []u8) ?[]const u8 {
+        const t = self.term;
+        t.lock.lockUncancelable(t.io);
+        defer t.lock.unlock(t.io);
+        if (fromOsc7(t.vt.pwd(), buf)) |p| return p;
+        const dir = fromTitle(t.vt.title()) orelse return null;
+        if (dir.len > buf.len) return null;
+        @memcpy(buf[0..dir.len], dir);
+        return buf[0..dir.len];
+    }
+
     /// What the shell titled itself, if that changed. In `gpa`.
     pub fn takeTitle(self: *TermTab) ?[]u8 {
         const t = self.term;
@@ -152,3 +166,59 @@ pub const TermTab = struct {
         return t.title(self.gpa) catch null;
     }
 };
+
+/// The path of an OSC 7 report ("file://host/path", its bytes %-escaped),
+/// decoded into `buf`.
+pub fn fromOsc7(report: []const u8, buf: []u8) ?[]const u8 {
+    var rest = report;
+    if (std.mem.startsWith(u8, rest, "file://")) {
+        rest = rest["file://".len..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+        rest = rest[slash..];
+    }
+    if (rest.len == 0 or rest[0] != '/') return null;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < rest.len) : (n += 1) {
+        if (n == buf.len) return null;
+        if (rest[i] == '%') {
+            if (i + 3 > rest.len) return null;
+            buf[n] = std.fmt.parseInt(u8, rest[i + 1 .. i + 3], 16) catch return null;
+            i += 3;
+        } else {
+            buf[n] = rest[i];
+            i += 1;
+        }
+    }
+    // A folder's name may end in a line break, but not one the shell sends.
+    if (std.mem.indexOfAny(u8, buf[0..n], "\x00\r\n") != null) return null;
+    return buf[0..n];
+}
+
+/// The folder in a title like "user@host: ~/dir", as bash sets it.
+pub fn fromTitle(title: []const u8) ?[]const u8 {
+    const colon = std.mem.indexOf(u8, title, ": ") orelse return null;
+    const who = title[0..colon];
+    const at = std.mem.indexOfScalar(u8, who, '@') orelse return null;
+    if (at == 0 or at + 1 == who.len or std.mem.indexOfAny(u8, who, " \t") != null) return null;
+    const dir = title[colon + 2 ..];
+    if (dir.len == 0 or (dir[0] != '/' and dir[0] != '~')) return null;
+    if (dir[0] == '~' and dir.len > 1 and dir[1] != '/') return null; // ~user
+    return dir;
+}
+
+test "the folder a shell reports" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("/home/a b/x", fromOsc7("file://vm/home/a%20b/x", &buf).?);
+    try std.testing.expectEqualStrings("/srv", fromOsc7("file:///srv", &buf).?);
+    try std.testing.expectEqualStrings("/t\u{1ec7}p", fromOsc7("file://h/t%E1%BB%87p", &buf).?);
+    try std.testing.expect(fromOsc7("", &buf) == null);
+    try std.testing.expect(fromOsc7("file://h/a%0Ab", &buf) == null);
+    try std.testing.expect(fromOsc7("file://h/a%zz", &buf) == null);
+    try std.testing.expectEqualStrings("~", fromTitle("testuser@vm: ~").?);
+    try std.testing.expectEqualStrings("~/src/app", fromTitle("me@box: ~/src/app").?);
+    try std.testing.expectEqualStrings("/etc/nginx", fromTitle("root@web-1: /etc/nginx").?);
+    try std.testing.expect(fromTitle("vim notes.txt") == null);
+    try std.testing.expect(fromTitle("htop: load 1.0") == null);
+    try std.testing.expect(fromTitle("me@box: ~bob") == null);
+}

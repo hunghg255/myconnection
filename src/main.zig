@@ -59,4 +59,5 @@ test {
     _ = @import("tunnel.zig");
     _ = @import("keys.zig");
     _ = @import("remote_edit.zig");
+    _ = @import("term_tab.zig");
 }

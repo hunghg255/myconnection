@@ -47,6 +47,12 @@ pub const FilesTab = struct {
     /// An editor with changes the user asked to close.
     closing_editor: ?*RemoteFile = null,
     discard_alert: ui.OverlayState = .{},
+    /// The folder the terminal's shell is in, as it said; `~` not expanded.
+    term_dir: std.ArrayList(u8) = .empty,
+    /// The server's pane goes where the terminal does.
+    follow: bool = false,
+    /// A folder to `cd` the terminal to; the session's to take, in `gpa`.
+    cd_request: ?[]u8 = null,
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, link: Link, start_dir: []const u8) !*FilesTab {
         const t = try gpa.create(FilesTab);
@@ -71,6 +77,7 @@ pub const FilesTab = struct {
         const home = myzig.path(gpa, .home, "myconnection") catch null;
         defer if (home) |h| gpa.free(h);
         t.local.goTo(home orelse "");
+        t.remote.terminal = link == .ssh;
         rb.goHome(start_dir);
         return t;
     }
@@ -78,6 +85,8 @@ pub const FilesTab = struct {
     pub fn destroy(t: *FilesTab) void {
         for (t.editors.items) |f| f.destroy();
         t.editors.deinit(t.gpa);
+        t.term_dir.deinit(t.gpa);
+        if (t.cd_request) |p| t.gpa.free(p);
         t.queue.deinit();
         t.local.deinit();
         t.remote.deinit();
@@ -191,6 +200,38 @@ pub const FilesTab = struct {
         t.showing = t.editors.items.len;
     }
 
+    /// Where the terminal's shell is now. Main thread, each frame.
+    pub fn noteTerminalFolder(t: *FilesTab, dir: []const u8) void {
+        if (std.mem.eql(u8, dir, t.term_dir.items)) return;
+        t.term_dir.clearRetainingCapacity();
+        t.term_dir.appendSlice(t.gpa, dir) catch return;
+        if (t.follow) t.goTerminalFolder();
+    }
+
+    /// The server's pane to the terminal's folder.
+    fn goTerminalFolder(t: *FilesTab) void {
+        const dir = t.term_dir.items;
+        if (dir.len == 0) return;
+        if (dir[0] != '~') return t.remote.goTo(dir);
+        var hb: [1024]u8 = undefined;
+        const home = t.remote.browser.homeDir(&hb) orelse return;
+        var pb: [2048]u8 = undefined;
+        const rest = std.mem.trimStart(u8, dir[1..], "/");
+        const path = if (rest.len == 0) home else std.fmt.bufPrint(&pb, "{s}/{s}", .{ std.mem.trimEnd(u8, home, "/"), rest }) catch return;
+        t.remote.goTo(path);
+    }
+
+    /// The folder to `cd` the terminal to, if one was asked for; in `gpa`.
+    pub fn takeCd(t: *FilesTab) ?[]u8 {
+        defer t.cd_request = null;
+        return t.cd_request;
+    }
+
+    fn askCd(t: *FilesTab, path: []const u8) void {
+        if (t.cd_request) |p| t.gpa.free(p);
+        t.cd_request = t.gpa.dupe(u8, path) catch null;
+    }
+
     /// Files open in the editor with changes not saved.
     pub fn unsaved(t: *const FilesTab) usize {
         var n: usize = 0;
@@ -270,6 +311,15 @@ pub const FilesTab = struct {
             ui.row(c, .{ .width = .fill, .padding = .xy(10, 6), .gap = 8, .align_items = .center });
             ui.text(c, "Transfer with", .{ .size = 12, .color = th.muted });
             _ = ui.segmented(c, &.{ "SFTP", "SCP" }, &t.method);
+            ui.spacer(c);
+            const known = t.term_dir.items.len > 0;
+            if (ui.checkbox(c, "Follow terminal", &t.follow) and t.follow) t.goTerminalFolder();
+            const go = ui.button(c, "Terminal's Folder", .{ .icon = "terminal", .size = 11, .variant = .ghost, .disabled = !known });
+            if (go.clicked) t.goTerminalFolder();
+            ui.tooltip(c, go, if (known) t.term_dir.items else "The shell hasn't said which folder it's in: its prompt sets no title, and it sends no OSC 7.");
+            const here = ui.button(c, "Open in Terminal", .{ .icon = "arrow.right", .size = 11, .variant = .ghost, .disabled = !t.remote.canReceive() });
+            if (here.clicked) t.askCd(t.remote.currentPath());
+            ui.tooltip(c, here, "cd the terminal to the server's folder shown here");
             ui.end(c);
         }
 
@@ -286,6 +336,9 @@ pub const FilesTab = struct {
             .transfer => t.transferChosen(a, .down),
             .edit => if (t.remote.currentEntry()) |e| {
                 if (t.remote.childPath(a, e.name)) |path| t.edit(path) else |_| {}
+            },
+            .cd => if (t.remote.currentEntry()) |e| {
+                if (t.remote.childPath(a, e.name)) |path| t.askCd(path) else |_| {}
             },
             .none => {},
         }

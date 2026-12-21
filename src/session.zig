@@ -427,6 +427,20 @@ pub const Session = struct {
             if (s.title) |old| s.gpa.free(old);
             s.title = title;
         };
+        if (s.term) |t| if (s.files_tab) |f| {
+            var buf: [1024]u8 = undefined;
+            if (t.folder(&buf)) |dir| f.noteTerminalFolder(dir);
+            if (f.takeCd()) |dir| {
+                defer s.gpa.free(dir);
+                const q = files.types.shellQuote(s.gpa, dir) catch return;
+                defer s.gpa.free(q);
+                const line = std.fmt.allocPrint(s.gpa, "cd -- {s}\r", .{q}) catch return;
+                defer s.gpa.free(line);
+                t.send(line);
+                s.mode = .terminal;
+                s.want_focus = true;
+            }
+        };
     }
 
     fn fail(s: *Session, err: anyerror) void {

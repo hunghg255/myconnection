@@ -16,7 +16,7 @@ const format = @import("format.zig");
 pub const Side = enum { local, remote };
 
 /// What the files tab is asked to do after a frame.
-pub const Action = enum { none, transfer, edit };
+pub const Action = enum { none, transfer, edit, cd };
 
 const columns: []const ui.TableColumn = &.{
     .{ .title = "Name", .sortable = true },
@@ -39,12 +39,14 @@ pub const Pane = struct {
     failure: ?[]u8 = null,
     loading: bool = true,
     /// The menu's choice: acted on after the frame's table.
-    menu_action: enum { none, open, transfer, edit, rename, delete, new_folder, refresh } = .none,
+    menu_action: enum { none, open, transfer, edit, cd, rename, delete, new_folder, refresh } = .none,
     name_dialog: ui.OverlayState = .{},
     name_field: ui.TextBuffer = .{},
     /// What the name dialog does: rename this entry, or make a folder.
     renaming: ?[]u8 = null,
     delete_alert: ui.OverlayState = .{},
+    /// The server has a terminal to send to a folder.
+    terminal: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, side: Side, b: *Browser) Pane {
         return .{ .gpa = gpa, .side = side, .browser = b, .selection = .init(gpa) };
@@ -219,6 +221,7 @@ pub const Pane = struct {
         if (is_dir and m.item("Open", .{ .icon = "folder" })) p.menu_action = .open;
         if (m.item(if (p.side == .local) "Upload" else "Download", .{ .icon = if (p.side == .local) "arrow.right" else "chevron.left" })) p.menu_action = .transfer;
         if (p.side == .remote and !is_dir and m.item("Edit", .{ .icon = "doc.text" })) p.menu_action = .edit;
+        if (p.side == .remote and is_dir and p.terminal and m.item("Open in Terminal", .{ .icon = "terminal" })) p.menu_action = .cd;
         m.separator();
         if (m.item("Rename…", .{ .icon = "pencil" })) p.menu_action = .rename;
         if (m.item("New Folder…", .{ .icon = "folder" })) p.menu_action = .new_folder;
@@ -324,6 +327,9 @@ pub const Pane = struct {
             .transfer => action = .transfer,
             .edit => if (current) |e| {
                 if (!e.is_dir) action = .edit;
+            },
+            .cd => if (current) |e| {
+                if (e.is_dir) action = .cd;
             },
             .rename => if (current) |e| p.startRename(e),
             .new_folder => p.startNewFolder(),

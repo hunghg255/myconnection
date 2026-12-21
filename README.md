@@ -33,6 +33,13 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
   thẳng lên server. Nếu ai đó đã sửa file trên server từ lúc bạn mở, app hỏi
   trước khi ghi đè. Chỉ file văn bản UTF-8 dưới 5 MB; đóng tab khi còn thay đổi
   chưa lưu thì app hỏi lại.
+- **File đi theo terminal:** ở tab Files, bật **Follow terminal** thì cột Server
+  tự đến thư mục mà shell đang đứng mỗi khi bạn `cd`; **Terminal's Folder** đến
+  đó một lần. Ngược lại, **Open in Terminal** (hoặc chuột phải một thư mục) gõ
+  `cd` tới thư mục đó trong terminal. App đọc thư mục từ OSC 7, hoặc từ tiêu đề
+  cửa sổ mà bash của Ubuntu/Debian đặt sẵn (`user@host: ~/dir`); shell khác cần
+  gửi OSC 7, ví dụ thêm vào `~/.bashrc`:
+  `PROMPT_COMMAND='printf "\e]7;file://%s%s\a" "$HOSTNAME" "$PWD"'`.
 - **Monitor:** CPU, RAM, swap, ổ `/`, mạng, load và uptime của server ngay cạnh
   shell, kèm biểu đồ 2 phút gần nhất. Đọc `/proc` qua một kênh SSH exec, chỉ
   chạy khi mở tab Monitor (server Linux).
