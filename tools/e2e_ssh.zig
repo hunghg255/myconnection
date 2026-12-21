@@ -73,6 +73,9 @@ pub fn main(init: std.process.Init) !void {
     }
     const x: Ctx = .{ .gpa = gpa, .io = io, .host = args[1], .password = args[2] };
     if (args.len > 3 and std.mem.eql(u8, args[3], "stall")) return stall(x);
+    if (args.len > 3 and std.mem.eql(u8, args[3], "jump")) return jumpHost(x);
+    if (args.len > 3 and std.mem.eql(u8, args[3], "otp")) return twoFactor(x);
+    if (args.len > 3 and std.mem.eql(u8, args[3], "keys")) return keyLogin(x);
     if (args.len > 3 and std.mem.eql(u8, args[3], "denied")) return deniedTrees(x);
     if (args.len > 4 and std.mem.eql(u8, args[3], "seaweed")) {
         const port = try std.fmt.parseInt(u16, args[4], 10);
@@ -124,14 +127,126 @@ pub fn main(init: std.process.Init) !void {
         say("ok   a refused host key: {s}", .{@errorName(err)});
     }
 
+    try keyLogin(x);
+    try agentLogin(x, init.environ_map.get("SSH_AUTH_SOCK"));
     try shell(x);
     try bigOutput(x, 2222, "plain");
     try bigOutput(x, 2331, "server rekeys each 1 MB");
     try clientRekey(x);
     try idleClose(x);
+    try forwarding(x);
+    try jumpHost(x);
+    try twoFactor(x);
     try stalledHandshake(x);
     try fileProtocols(x);
     say("ALL PASSED", .{});
+}
+
+fn loadKey(x: Ctx, name: []const u8, passphrase: []const u8) !ssh.Key {
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "src/ssh/testkeys/{s}", .{name});
+    const text = try Dir.cwd().readFileAlloc(x.io, path, x.gpa, .limited(64 << 10));
+    defer x.gpa.free(text);
+    return ssh.userkey.parse(x.gpa, text, passphrase);
+}
+
+/// Public key login: each kind of key the test server has in its
+/// authorized_keys; a key it lacks, alone and then with the password after.
+fn keyLogin(x: Ctx) !void {
+    const authorized = [_]struct { name: []const u8, pass: []const u8 = "" }{
+        .{ .name = "k_ed" },
+        .{ .name = "k_ed_enc", .pass = "pass phrase" },
+        .{ .name = "k_ec" },
+        .{ .name = "k_rsa" },
+        .{ .name = "k_rsa_enc", .pass = "pw" },
+        // PuTTY's files of the same keys.
+        .{ .name = "k_ed_enc.ppk", .pass = "pp word" },
+        .{ .name = "k_ec.ppk" },
+        .{ .name = "k_rsa_enc_v2.ppk", .pass = "pp word" },
+    };
+    for (authorized) |k| {
+        var key = try loadKey(x, k.name, k.pass);
+        defer key.wipe();
+        const conn = Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = "", .keys = &.{key.identity()}, .verifier = .{ .func = accept } }) catch |err| {
+            say("FAIL key login with {s}: {s}", .{ k.name, @errorName(err) });
+            return err;
+        };
+        defer conn.destroy();
+        try expectEcho(x, conn);
+        say("ok   key login: {s}", .{k.name});
+    }
+    var stranger = try loadKey(x, "k_ec384", "");
+    defer stranger.wipe();
+    if (Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = "", .keys = &.{stranger.identity()}, .verifier = .{ .func = accept } })) |c| {
+        c.destroy();
+        return error.StrangerKeyAccepted;
+    } else |err| {
+        if (err != error.KeyRefused) return err;
+        say("ok   a key the server lacks: {s}", .{@errorName(err)});
+    }
+    const conn = try Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = x.password, .keys = &.{stranger.identity()}, .verifier = .{ .func = accept } });
+    defer conn.destroy();
+    try expectEcho(x, conn);
+    say("ok   a refused key, then the password", .{});
+}
+
+/// Login with each key of a running agent, one at a time: the run's
+/// ssh-agent holds k_ed, k_ec and k_rsa, and k_ec384, which the server lacks.
+fn agentLogin(x: Ctx, sock: ?[]const u8) !void {
+    const path = sock orelse {
+        say("skip agent login: SSH_AUTH_SOCK isn't set", .{});
+        return;
+    };
+    const agent = try ssh.agent.Agent.open(x.gpa, x.io, path);
+    defer agent.destroy();
+    var ids: std.ArrayList(ssh.Identity) = .empty;
+    defer ids.deinit(x.gpa);
+    try agent.identities(&ids);
+    var accepted: usize = 0;
+    for (ids.items, agent.keys.items[0..ids.items.len]) |id, k| {
+        if (Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = "", .keys = &.{id}, .verifier = .{ .func = accept } })) |conn| {
+            defer conn.destroy();
+            try expectEcho(x, conn);
+            accepted += 1;
+            say("ok   agent login: {s} ({s})", .{ k.comment, id.algorithms[0] });
+        } else |err| {
+            if (err != error.KeyRefused) return err;
+            say("ok   agent key the server lacks: {s}, {s}", .{ k.comment, @errorName(err) });
+        }
+    }
+    if (accepted == 0) return error.NoAgentKeyAccepted;
+    // All of them at once: the first the server takes wins.
+    const conn = try Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2222, .user = "testuser", .password = "", .keys = ids.items, .verifier = .{ .func = accept } });
+    conn.destroy();
+    say("ok   agent login with all {d} keys offered", .{ids.items.len});
+}
+
+/// `ssh -J`: a second connection through the first's direct-tcpip channel,
+/// with a large transfer through both, and the jump host closing under it.
+fn jumpHost(x: Ctx) !void {
+    const jump = try connect(x, 2222);
+    defer jump.destroy();
+    const ch = try jump.openDirect("127.0.0.1", 2311, "127.0.0.1", 0);
+    const inner = Conn.connectVia(x.gpa, x.io, ch, .{ .host = "127.0.0.1", .port = 2311, .user = "testuser", .password = x.password, .verifier = .{ .func = accept } }) catch |err| {
+        say("FAIL jump host: {s}", .{@errorName(err)});
+        return err;
+    };
+    try expectEcho(x, inner);
+    const out = try run(x.gpa, inner, "head -c 8000000 /dev/urandom");
+    defer x.gpa.free(out);
+    if (out.len != 8000000) return error.JumpTransferBroken;
+    inner.destroy();
+    say("ok   jump host: through 2222 to 2311, a shell and 8 MB", .{});
+
+    // A jump host that goes away takes the inner connection with it.
+    const ch2 = try jump.openDirect("127.0.0.1", 2311, "127.0.0.1", 0);
+    const inner2 = try Conn.connectVia(x.gpa, x.io, ch2, .{ .host = "127.0.0.1", .port = 2311, .user = "testuser", .password = x.password, .verifier = .{ .func = accept } });
+    defer inner2.destroy();
+    jump.shutdown();
+    var waited: usize = 0;
+    while (inner2.alive() and waited < 50) : (waited += 1) try x.io.sleep(.fromMilliseconds(100), .awake);
+    if (inner2.alive()) return error.InnerOutlivedJump;
+    say("ok   jump host closed: the inner connection ended too", .{});
 }
 
 /// A terminal: a PTY, a shell, a resize, typed input.
@@ -226,6 +341,36 @@ fn clientRekey(x: Ctx) !void {
     }
     if (conn.kexes < 5) return error.NoRekeyHappened;
     say("ok   16 MB up, checksum matches, {d} key exchange(s) we started", .{conn.kexes});
+}
+
+/// Port forwarding, within one connection: the server listens for us (a
+/// remote forward on a port it chooses), and a direct-tcpip channel to that
+/// port comes back to us as a forwarded-tcpip channel. Bytes cross both
+/// ways, and stopping the forward closes the server's port.
+fn forwarding(x: Ctx) !void {
+    const conn = try connect(x, 2222);
+    defer conn.destroy();
+    const port = try conn.listenRemote("localhost", 0);
+    if (port == 0) return error.NoPortChosen;
+    const out = try conn.openDirect("127.0.0.1", port, "127.0.0.1", 0);
+    defer out.close();
+    const in = conn.acceptRemote(port) orelse return error.NoForwardedChannel;
+    defer in.close();
+    try out.write("ping");
+    var buf: [4]u8 = undefined;
+    try in.readAll(&buf);
+    if (!std.mem.eql(u8, &buf, "ping")) return error.WrongBytes;
+    try in.write("pong");
+    try out.readAll(&buf);
+    if (!std.mem.eql(u8, &buf, "pong")) return error.WrongBytes;
+    conn.unlistenRemote("localhost", port);
+    if (conn.acceptRemote(port) != null) return error.ForwardStillOpen;
+    // The server's port is closed now: a channel to it is refused.
+    if (conn.openDirect("127.0.0.1", port, "127.0.0.1", 0)) |ch| {
+        ch.close();
+        return error.ForwardStillOpen;
+    } else |_| {}
+    say("ok   forwarding: remote port {d}, direct-tcpip to it came back, both ways; stopped", .{port});
 }
 
 /// Closing an idle connection doesn't wait on the blocked read.
@@ -739,5 +884,93 @@ fn seaweedChecks(x: Ctx, port: u16, key: []const u8) !void {
     } else |err| {
         if (err != error.NotSeaweedFiler and err != error.ConnectionRefused) return err;
         say("ok   seaweed: the master's port isn't a filer ({s})", .{@errorName(err)});
+    }
+}
+
+const otp_secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+
+/// What the prompter was asked, and how it answers.
+const Asked = struct {
+    io: std.Io,
+    count: usize = 0,
+    last: [128]u8 = undefined,
+    last_len: usize = 0,
+    /// Answers with the code, or gives up.
+    give_up: bool = false,
+
+    fn ask(ctx: ?*anyopaque, gpa: std.mem.Allocator, ch: ssh.Challenge) ?[][]u8 {
+        const a: *Asked = @ptrCast(@alignCast(ctx.?));
+        a.count += 1;
+        const q = if (ch.questions.len > 0) ch.questions[0].text else "";
+        a.last_len = @min(q.len, a.last.len);
+        @memcpy(a.last[0..a.last_len], q[0..a.last_len]);
+        if (a.give_up) return null;
+        const out = gpa.alloc([]u8, ch.questions.len) catch return null;
+        var key_buf: [64]u8 = undefined;
+        const key = ssh.totp.decodeSecret(otp_secret, &key_buf) catch return null;
+        const now = std.Io.Timestamp.now(a.io, .real).toMilliseconds();
+        var code_buf: [ssh.totp.digits]u8 = undefined;
+        const code = ssh.totp.code(key, @divFloor(now, 1000), &code_buf);
+        for (out) |*o| o.* = gpa.dupe(u8, code) catch return null;
+        return out;
+    }
+};
+
+/// Two-factor logins through PAM's google-authenticator: port 2341 asks
+/// otpuser for the password, then a code (keyboard-interactive alone);
+/// port 2342 takes otpkey's key, then asks for a code.
+fn twoFactor(x: Ctx) !void {
+    var key_buf: [64]u8 = undefined;
+    const secret = try ssh.totp.decodeSecret(otp_secret, &key_buf);
+
+    // The password and the code both answered without the user.
+    var none: Asked = .{ .io = x.io };
+    {
+        const conn = Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2341, .user = "otpuser", .password = x.password, .totp = secret, .prompter = .{ .ctx = &none, .func = Asked.ask }, .verifier = .{ .func = accept } }) catch |err| {
+            say("FAIL password + saved code: {s}", .{@errorName(err)});
+            return err;
+        };
+        defer conn.destroy();
+        try expectEcho(x, conn);
+        if (none.count != 0) return error.AskedNeedlessly;
+        say("ok   password and a code from the saved secret", .{});
+    }
+    // No secret saved: the code is the user's to give.
+    var user: Asked = .{ .io = x.io };
+    {
+        const conn = try Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2341, .user = "otpuser", .password = x.password, .prompter = .{ .ctx = &user, .func = Asked.ask }, .verifier = .{ .func = accept } });
+        defer conn.destroy();
+        try expectEcho(x, conn);
+        if (user.count != 1) return error.NotAsked;
+        say("ok   password, then the user's code (asked: \"{s}\")", .{user.last[0..user.last_len]});
+    }
+    // The user gives up.
+    var quit: Asked = .{ .io = x.io, .give_up = true };
+    if (Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2341, .user = "otpuser", .password = x.password, .prompter = .{ .ctx = &quit, .func = Asked.ask }, .verifier = .{ .func = accept } })) |c| {
+        c.destroy();
+        return error.LoggedInWithoutCode;
+    } else |err| {
+        if (err != error.AuthCancelled) return err;
+        say("ok   the user closing the question: {s}", .{@errorName(err)});
+    }
+    // A key, then a code: a partial success, then keyboard-interactive.
+    var key = try loadKey(x, "k_ed", "");
+    defer key.wipe();
+    {
+        const conn = Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2342, .user = "otpkey", .password = "", .keys = &.{key.identity()}, .totp = secret, .prompter = .{ .ctx = &none, .func = Asked.ask }, .verifier = .{ .func = accept } }) catch |err| {
+            say("FAIL key + code: {s}", .{@errorName(err)});
+            return err;
+        };
+        defer conn.destroy();
+        try expectEcho(x, conn);
+        if (none.count != 0) return error.AskedNeedlessly;
+        say("ok   a key, then a code from the saved secret", .{});
+    }
+    if (Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2342, .user = "otpkey", .password = "", .keys = &.{key.identity()}, .verifier = .{ .func = accept } })) |c| {
+        c.destroy();
+        return error.LoggedInWithoutCode;
+    } else |err| {
+        if (err != error.MoreAuthNeeded) return err;
+        say("ok   a key alone where a code is wanted too: {s}", .{@errorName(err)});
     }
 }

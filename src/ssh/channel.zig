@@ -122,8 +122,8 @@ pub const Channel = struct {
         var buf: [9 + (32 << 10)]u8 = undefined;
         while (rest.len > 0) {
             c.state_lock.lockUncancelable(c.io);
-            while (ch.remote_window == 0 and c.failure == null and !ch.remote_closed) c.state_cond.waitUncancelable(c.io, &c.state_lock);
-            if (c.failure != null or ch.remote_closed) {
+            while (ch.remote_window == 0 and c.failure == null and !ch.remote_closed and !ch.read_stopped) c.state_cond.waitUncancelable(c.io, &c.state_lock);
+            if (c.failure != null or ch.remote_closed or ch.read_stopped) {
                 c.state_lock.unlock(c.io);
                 return error.ChannelClosed;
             }
@@ -194,7 +194,8 @@ pub const Channel = struct {
         try ch.conn.t.send(&b);
     }
 
-    /// Wakes a blocked `read`, from another thread, which then returns 0.
+    /// Wakes a blocked `read`, from another thread, which then returns 0; a
+    /// `write` waiting for the server's window fails.
     pub fn shutdownRead(ch: *Channel) void {
         const c = ch.conn;
         c.state_lock.lockUncancelable(c.io);
@@ -246,6 +247,46 @@ pub const Channel = struct {
 
 /// Opens a session channel.
 pub fn open(c: *Conn) !*Channel {
+    return openKind(c, "session", "");
+}
+
+/// Opens a channel to `host:port` as the server reaches it (RFC 4254 7.2):
+/// what local and dynamic forwarding carry. `origin` is who asked, as the
+/// server's logs show it.
+pub fn openDirectTcpip(c: *Conn, host: []const u8, port: u16, origin_host: []const u8, origin_port: u16) !*Channel {
+    var w = wire.Writer.init(c.gpa);
+    defer w.deinit();
+    try w.string(host);
+    try w.int(u32, port);
+    try w.string(origin_host);
+    try w.int(u32, origin_port);
+    return openKind(c, "direct-tcpip", w.bytes());
+}
+
+/// Takes a channel the server opened (a remote forward's connection): it is
+/// open at once. On the reader thread, so it never waits.
+pub fn accept(c: *Conn, sender: u32, window: u32, max_packet: u32) !*Channel {
+    const ch = try c.gpa.create(Channel);
+    c.state_lock.lockUncancelable(c.io);
+    ch.* = .{ .conn = c, .local_id = c.next_channel, .remote_id = sender, .remote_window = window, .remote_max_packet = max_packet, .state = .open };
+    c.next_channel +%= 1;
+    c.channels.append(c.gpa, ch) catch |e| {
+        c.state_lock.unlock(c.io);
+        c.gpa.destroy(ch);
+        return e;
+    };
+    c.state_lock.unlock(c.io);
+    var b: [17]u8 = undefined;
+    b[0] = msg.channel_open_confirmation;
+    std.mem.writeInt(u32, b[1..5], sender, .big);
+    std.mem.writeInt(u32, b[5..9], ch.local_id, .big);
+    std.mem.writeInt(u32, b[9..13], local_window, .big);
+    std.mem.writeInt(u32, b[13..17], local_max_packet, .big);
+    try c.t.sendOrDefer(&b);
+    return ch;
+}
+
+fn openKind(c: *Conn, kind: []const u8, extra: []const u8) !*Channel {
     const ch = try c.gpa.create(Channel);
     c.state_lock.lockUncancelable(c.io);
     if (c.failure != null) {
@@ -266,10 +307,11 @@ pub fn open(c: *Conn) !*Channel {
     var w = wire.Writer.init(c.gpa);
     defer w.deinit();
     try w.byte(msg.channel_open);
-    try w.string("session");
+    try w.string(kind);
     try w.int(u32, ch.local_id);
     try w.int(u32, local_window);
     try w.int(u32, local_max_packet);
+    try w.raw(extra);
     try c.t.send(w.bytes());
 
     c.state_lock.lockUncancelable(c.io);

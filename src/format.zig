@@ -38,6 +38,10 @@ const TimeZoneInformation = extern struct {
 };
 extern "kernel32" fn GetTimeZoneInformation(info: *TimeZoneInformation) callconv(.winapi) u32;
 
+pub fn localOffsetSeconds() i64 {
+    return localOffset();
+}
+
 /// Seconds east of UTC. Elsewhere than Windows: UTC, for now.
 fn localOffset() i64 {
     if (builtin.os.tag != .windows) return 0;

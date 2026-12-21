@@ -22,7 +22,13 @@ pub fn main(init: std.process.Init) !void {
     const store_path = if (data_dir) |d| try std.fs.path.join(gpa, &.{ d, "hosts.json" }) else null;
     defer if (store_path) |p| gpa.free(p);
 
-    var state: App = .{ .gpa = gpa, .io = init.io, .store = .init(gpa, init.io, store_path), .platform = app };
+    const home = init.environ_map.get("HOME") orelse init.environ_map.get("USERPROFILE");
+    @import("keys.zig").home = home;
+    @import("keys.zig").auth_sock = init.environ_map.get("SSH_AUTH_SOCK");
+    const ssh_config = if (home) |h| try std.fs.path.join(gpa, &.{ h, ".ssh", "config" }) else null;
+    defer if (ssh_config) |p| gpa.free(p);
+
+    var state: App = .{ .gpa = gpa, .io = init.io, .store = .init(gpa, init.io, store_path), .platform = app, .ssh_config_path = ssh_config };
     defer state.deinit();
     state.store.load();
     app.setAppearance(state.store.prefs.appearance);
@@ -47,4 +53,16 @@ test {
     _ = @import("format.zig");
     _ = @import("browser.zig");
     _ = @import("settings.zig");
+    _ = @import("monitor.zig");
+    _ = @import("sshconfig.zig");
+    _ = @import("proxy.zig");
+    _ = @import("tunnel.zig");
+    _ = @import("keys.zig");
+    _ = @import("remote_edit.zig");
+    _ = @import("term_tab.zig");
+    _ = @import("session.zig");
+    _ = @import("importers.zig");
+    _ = @import("backup.zig");
+    _ = @import("term_search.zig");
+    _ = @import("session_log.zig");
 }

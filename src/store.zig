@@ -19,6 +19,18 @@ pub const Host = struct {
     /// Where the files tab starts; the login's directory when empty.
     start_dir: []const u8 = "",
     last_used_ms: i64 = 0,
+    /// A label color, by name (`label_colors`); none when empty.
+    color: []const u8 = "",
+    /// Words to find it by, separated by commas.
+    tags: []const u8 = "",
+    /// SSH only: how it logs in. With a key, the saved secret is the key's
+    /// passphrase; with an agent there is none.
+    auth: Auth = .password,
+    /// The private key's file; empty for the usual ones in ~/.ssh.
+    key_path: []const u8 = "",
+    /// SSH only: the id of the saved host to go through (`ssh -J`); 0 for
+    /// none.
+    jump_host: u64 = 0,
 
     pub fn label(h: Host) []const u8 {
         return if (h.name.len > 0) h.name else h.host;
@@ -26,6 +38,47 @@ pub const Host = struct {
 
     pub fn secretAccount(h: Host, buf: []u8) []const u8 {
         return std.fmt.bufPrint(buf, "host-{d}", .{h.id}) catch "";
+    }
+
+    /// Where its one-time codes' secret (base32) is kept, if it has one.
+    pub fn otpAccount(h: Host, buf: []u8) []const u8 {
+        return std.fmt.bufPrint(buf, "host-{d}-otp", .{h.id}) catch "";
+    }
+};
+
+/// The colors a host can be labelled with, as the file names them.
+pub const label_colors = [_][]const u8{ "red", "orange", "yellow", "green", "teal", "blue", "purple", "gray" };
+
+/// A command kept to type into a terminal with a click.
+pub const Snippet = struct {
+    name: []const u8 = "",
+    command: []const u8 = "",
+};
+
+/// With `agent`, the keys of a running SSH agent (ssh-agent, Pageant).
+pub const Auth = enum { password, key, agent };
+
+pub const ForwardKind = enum { local, remote, dynamic };
+
+/// A port forwarding rule of a host, started on its SSH connection.
+pub const Forward = struct {
+    id: u64 = 0,
+    host_id: u64 = 0,
+    /// `ForwardKind` by name: one this version doesn't know reads as local.
+    kind: []const u8 = "local",
+    /// Where it listens: on this computer (local, dynamic) or on the server
+    /// (remote).
+    bind_host: []const u8 = "127.0.0.1",
+    bind_port: u16 = 0,
+    /// Where connections go: as the server reaches it (local), or as this
+    /// computer does (remote). Dynamic asks each client.
+    dest_host: []const u8 = "",
+    dest_port: u16 = 0,
+    /// Starts as the host connects.
+    auto_start: bool = false,
+
+    pub fn kindOf(f: Forward) ForwardKind {
+        return std.meta.stringToEnum(ForwardKind, f.kind) orelse .local;
     }
 };
 
@@ -65,6 +118,10 @@ pub const Prefs = struct {
     accent: Accent = .blue,
     /// An index into `terminal_themes`.
     terminal: usize = 0,
+    /// A dropped SSH connection connects again by itself.
+    auto_reconnect: bool = true,
+    /// Each terminal's output goes to a text file in the logs folder.
+    log_sessions: bool = false,
 };
 
 /// `Prefs` in the file: as words, so that a value this version doesn't know
@@ -73,18 +130,24 @@ const FilePrefs = struct {
     appearance: []const u8 = "system",
     accent: []const u8 = "blue",
     terminal: []const u8 = "",
+    auto_reconnect: bool = true,
+    log_sessions: bool = false,
 };
 
 const File = struct {
     hosts: []const Host = &.{},
     known_hosts: []const KnownHost = &.{},
     settings: FilePrefs = .{},
+    snippets: []const Snippet = &.{},
+    forwards: []const Forward = &.{},
 };
 
 fn prefsFromFile(f: FilePrefs) Prefs {
     var p: Prefs = .{};
     if (std.meta.stringToEnum(myzig.Appearance, f.appearance)) |a| p.appearance = a;
     if (std.meta.stringToEnum(Accent, f.accent)) |a| p.accent = a;
+    p.auto_reconnect = f.auto_reconnect;
+    p.log_sessions = f.log_sessions;
     for (terminal_themes[1..], 1..) |name, i| {
         if (std.mem.eql(u8, name, f.terminal)) p.terminal = i;
     }
@@ -96,6 +159,8 @@ fn prefsToFile(p: Prefs) FilePrefs {
         .appearance = @tagName(p.appearance),
         .accent = @tagName(p.accent),
         .terminal = if (p.terminal == 0) "" else terminal_themes[p.terminal],
+        .auto_reconnect = p.auto_reconnect,
+        .log_sessions = p.log_sessions,
     };
 }
 
@@ -113,6 +178,9 @@ pub const Store = struct {
     /// Each host's strings are its own, allocated with `gpa`.
     hosts: std.ArrayList(Host) = .empty,
     known: std.ArrayList(KnownHost) = .empty,
+    snippets: std.ArrayList(Snippet) = .empty,
+    forwards: std.ArrayList(Forward) = .empty,
+    next_forward_id: u64 = 1,
     next_id: u64 = 1,
     prefs: Prefs = .{},
 
@@ -125,6 +193,64 @@ pub const Store = struct {
         s.hosts.deinit(s.gpa);
         for (s.known.items) |k| s.freeKnown(k);
         s.known.deinit(s.gpa);
+        for (s.snippets.items) |x| s.freeSnippet(x);
+        s.snippets.deinit(s.gpa);
+        for (s.forwards.items) |f| s.freeForward(f);
+        s.forwards.deinit(s.gpa);
+    }
+
+    fn freeForward(s: *Store, f: Forward) void {
+        s.gpa.free(f.kind);
+        s.gpa.free(f.bind_host);
+        s.gpa.free(f.dest_host);
+    }
+
+    fn dupeForward(s: *Store, f: Forward) !Forward {
+        var o = f;
+        o.kind = try s.gpa.dupe(u8, f.kind);
+        errdefer s.gpa.free(o.kind);
+        o.bind_host = try s.gpa.dupe(u8, f.bind_host);
+        errdefer s.gpa.free(o.bind_host);
+        o.dest_host = try s.gpa.dupe(u8, f.dest_host);
+        return o;
+    }
+
+    /// Adds `f` as a new rule, or replaces the rule with its id, and saves.
+    /// The id it has now.
+    pub fn putForward(s: *Store, f: Forward) !u64 {
+        var copy = try s.dupeForward(f);
+        errdefer s.freeForward(copy);
+        if (copy.id != 0) {
+            if (s.findForward(copy.id)) |old| {
+                s.freeForward(old.*);
+                old.* = copy;
+                s.save();
+                return copy.id;
+            }
+        }
+        copy.id = s.next_forward_id;
+        s.next_forward_id += 1;
+        try s.forwards.append(s.gpa, copy);
+        s.save();
+        return copy.id;
+    }
+
+    pub fn findForward(s: *Store, id: u64) ?*Forward {
+        for (s.forwards.items) |*f| if (f.id == id) return f;
+        return null;
+    }
+
+    pub fn removeForward(s: *Store, id: u64) void {
+        for (s.forwards.items, 0..) |f, i| if (f.id == id) {
+            s.freeForward(s.forwards.orderedRemove(i));
+            s.save();
+            return;
+        };
+    }
+
+    fn freeSnippet(s: *Store, x: Snippet) void {
+        s.gpa.free(x.name);
+        s.gpa.free(x.command);
     }
 
     fn freeHost(s: *Store, h: Host) void {
@@ -133,6 +259,9 @@ pub const Store = struct {
         s.gpa.free(h.host);
         s.gpa.free(h.user);
         s.gpa.free(h.start_dir);
+        s.gpa.free(h.color);
+        s.gpa.free(h.tags);
+        s.gpa.free(h.key_path);
     }
 
     fn freeKnown(s: *Store, k: KnownHost) void {
@@ -148,6 +277,9 @@ pub const Store = struct {
         o.host = try s.gpa.dupe(u8, h.host);
         o.user = try s.gpa.dupe(u8, h.user);
         o.start_dir = try s.gpa.dupe(u8, h.start_dir);
+        o.color = try s.gpa.dupe(u8, h.color);
+        o.tags = try s.gpa.dupe(u8, h.tags);
+        o.key_path = try s.gpa.dupe(u8, h.key_path);
         return o;
     }
 
@@ -175,11 +307,16 @@ pub const Store = struct {
             s.next_id = @max(s.next_id, h.id + 1);
         }
         for (f.known_hosts) |k| try s.remember(k.address, k.algorithm, k.fingerprint);
+        for (f.snippets) |x| try s.addSnippet(x);
+        for (f.forwards) |x| {
+            try s.forwards.append(s.gpa, try s.dupeForward(x));
+            s.next_forward_id = @max(s.next_forward_id, x.id + 1);
+        }
         s.prefs = prefsFromFile(f.settings);
     }
 
     pub fn toJson(s: *Store, gpa: std.mem.Allocator) ![]u8 {
-        return std.json.Stringify.valueAlloc(gpa, File{ .hosts = s.hosts.items, .known_hosts = s.known.items, .settings = prefsToFile(s.prefs) }, .{ .whitespace = .indent_2 });
+        return std.json.Stringify.valueAlloc(gpa, File{ .hosts = s.hosts.items, .known_hosts = s.known.items, .settings = prefsToFile(s.prefs), .snippets = s.snippets.items, .forwards = s.forwards.items }, .{ .whitespace = .indent_2 });
     }
 
     /// Writes the file: to a temporary one first, so a crash can't leave half.
@@ -227,11 +364,45 @@ pub const Store = struct {
         for (s.hosts.items, 0..) |h, i| if (h.id == id) {
             var buf: [32]u8 = undefined;
             _ = myzig.secrets.delete(secret_service, h.secretAccount(&buf)) catch {};
+            _ = myzig.secrets.delete(secret_service, h.otpAccount(&buf)) catch {};
             s.freeHost(h);
             _ = s.hosts.orderedRemove(i);
+            // Hosts that went through it now connect directly.
+            for (s.hosts.items) |*o| if (o.jump_host == id) {
+                o.jump_host = 0;
+            };
+            // Its forwarding rules go with it.
+            var j: usize = 0;
+            while (j < s.forwards.items.len) {
+                if (s.forwards.items[j].host_id == id) {
+                    s.freeForward(s.forwards.orderedRemove(j));
+                } else j += 1;
+            }
             s.save();
             return;
         };
+    }
+
+    /// Whether a host with this address, port and user is saved already.
+    pub fn hasHost(s: *const Store, host: []const u8, port: u16, user: []const u8) bool {
+        for (s.hosts.items) |h| {
+            if (h.port == port and std.ascii.eqlIgnoreCase(h.host, host) and std.mem.eql(u8, h.user, user)) return true;
+        }
+        return false;
+    }
+
+    /// Keeps a copy of `x`, after the others. Not saved: `save` does.
+    pub fn addSnippet(s: *Store, x: Snippet) !void {
+        const name = try s.gpa.dupe(u8, x.name);
+        errdefer s.gpa.free(name);
+        const command = try s.gpa.dupe(u8, x.command);
+        errdefer s.gpa.free(command);
+        try s.snippets.append(s.gpa, .{ .name = name, .command = command });
+    }
+
+    pub fn removeSnippet(s: *Store, i: usize) void {
+        if (i >= s.snippets.items.len) return;
+        s.freeSnippet(s.snippets.orderedRemove(i));
     }
 
     pub fn trust(s: *const Store, address: []const u8, algorithm: []const u8, fingerprint: []const u8) Trust {
@@ -266,11 +437,12 @@ test "hosts and keys survive a round trip, without passwords" {
     const gpa = std.testing.allocator;
     var a: Store = .init(gpa, std.testing.io, null);
     defer a.deinit();
-    const id = try a.put(.{ .name = "web", .host = "1.2.3.4", .port = 2200, .user = "root", .group = "prod" });
+    const id = try a.put(.{ .name = "web", .host = "1.2.3.4", .port = 2200, .user = "root", .group = "prod", .auth = .key, .key_path = "~/.ssh/web" });
     try a.remember("1.2.3.4:2200", "ssh-ed25519", "SHA256:abc");
     const json = try a.toJson(gpa);
     defer gpa.free(json);
-    try std.testing.expect(std.mem.indexOf(u8, json, "password") == null);
+    // No field holds a password ("auth" may name the method).
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"password\":") == null);
 
     var b: Store = .init(gpa, std.testing.io, null);
     defer b.deinit();
@@ -278,6 +450,8 @@ test "hosts and keys survive a round trip, without passwords" {
     const h = b.find(id).?;
     try std.testing.expectEqualStrings("web", h.name);
     try std.testing.expectEqual(2200, h.port);
+    try std.testing.expectEqual(.key, h.auth);
+    try std.testing.expectEqualStrings("~/.ssh/web", h.key_path);
     try std.testing.expectEqual(.trusted, b.trust("1.2.3.4:2200", "ssh-ed25519", "SHA256:abc"));
     // New ids don't reuse old ones.
     const next = try b.put(.{ .host = "x" });
@@ -288,7 +462,7 @@ test "settings survive a round trip" {
     const gpa = std.testing.allocator;
     var a: Store = .init(gpa, std.testing.io, null);
     defer a.deinit();
-    a.prefs = .{ .appearance = .dark, .accent = .teal, .terminal = 4 };
+    a.prefs = .{ .appearance = .dark, .accent = .teal, .terminal = 4, .auto_reconnect = false, .log_sessions = true };
     const json = try a.toJson(gpa);
     defer gpa.free(json);
     var b: Store = .init(gpa, std.testing.io, null);
@@ -297,6 +471,8 @@ test "settings survive a round trip" {
     try std.testing.expectEqual(.dark, b.prefs.appearance);
     try std.testing.expectEqual(.teal, b.prefs.accent);
     try std.testing.expectEqual(4, b.prefs.terminal);
+    try std.testing.expect(!b.prefs.auto_reconnect);
+    try std.testing.expect(b.prefs.log_sessions);
 }
 
 test "a file from before settings loads, and unknown settings keep the hosts" {
@@ -370,4 +546,45 @@ test "editing a host keeps its id, and frees what it replaces" {
     try std.testing.expectEqual(id, again);
     try std.testing.expectEqual(1, s.hosts.items.len);
     try std.testing.expectEqualStrings("b", s.find(id).?.name);
+}
+
+test "colors, tags and snippets survive a round trip" {
+    const gpa = std.testing.allocator;
+    var a: Store = .init(gpa, std.testing.io, null);
+    defer a.deinit();
+    const id = try a.put(.{ .host = "h", .user = "root", .color = "green", .tags = "web, eu" });
+    try a.addSnippet(.{ .name = "Disk", .command = "df -h" });
+    const json = try a.toJson(gpa);
+    defer gpa.free(json);
+    var b: Store = .init(gpa, std.testing.io, null);
+    defer b.deinit();
+    try b.loadFrom(json);
+    try std.testing.expectEqualStrings("green", b.find(id).?.color);
+    try std.testing.expectEqualStrings("web, eu", b.find(id).?.tags);
+    try std.testing.expectEqualStrings("df -h", b.snippets.items[0].command);
+    try std.testing.expect(b.hasHost("H", 22, "root"));
+    try std.testing.expect(!b.hasHost("h", 22, "admin"));
+    b.removeSnippet(0);
+    try std.testing.expectEqual(0, b.snippets.items.len);
+}
+
+test "forwarding rules survive a round trip" {
+    const gpa = std.testing.allocator;
+    var a: Store = .init(gpa, std.testing.io, null);
+    defer a.deinit();
+    const host = try a.put(.{ .host = "h", .user = "root" });
+    const fid = try a.putForward(.{ .host_id = host, .kind = "remote", .bind_host = "localhost", .bind_port = 9000, .dest_host = "127.0.0.1", .dest_port = 3000, .auto_start = true });
+    _ = try a.putForward(.{ .id = fid, .host_id = host, .kind = "remote", .bind_host = "localhost", .bind_port = 9001, .dest_host = "127.0.0.1", .dest_port = 3000 });
+    const json = try a.toJson(gpa);
+    defer gpa.free(json);
+    var b: Store = .init(gpa, std.testing.io, null);
+    defer b.deinit();
+    try b.loadFrom(json);
+    try std.testing.expectEqual(1, b.forwards.items.len);
+    const f = b.findForward(fid).?;
+    try std.testing.expectEqual(.remote, f.kindOf());
+    try std.testing.expectEqual(9001, f.bind_port);
+    try std.testing.expect(try b.putForward(.{ .host_id = host }) > fid);
+    b.removeForward(fid);
+    try std.testing.expect(b.findForward(fid) == null);
 }

@@ -20,6 +20,13 @@ fn accentColor(a: Accent) ui.Color {
     });
 }
 
+/// A host's label color, by the name the store keeps; null for none.
+pub fn labelColor(name: []const u8) ?ui.Color {
+    const colors = [_]u24{ 0xef4444, 0xf97316, 0xeab308, 0x22c55e, 0x14b8a6, 0x3b82f6, 0x8b5cf6, 0x8e8e93 };
+    for (store_mod.label_colors, colors) |n, x| if (std.mem.eql(u8, n, name)) return .hex(x);
+    return null;
+}
+
 /// Makes the chosen look the frame's. First in the view. `App.setAppearance`
 /// does the title bar and the system's side of it.
 pub fn applyTheme(store: *const Store, c: *ui.Context) void {
@@ -44,6 +51,7 @@ pub fn terminalColors(index: usize) TerminalColors {
 
 pub const SettingsView = struct {
     dialog: ui.OverlayState = .{},
+    backup: @import("backup_view.zig").BackupView = .{},
     terminal_box: ui.SelectState = .{},
 
     pub fn show(s: *SettingsView) void {
@@ -51,6 +59,7 @@ pub const SettingsView = struct {
     }
 
     pub fn view(s: *SettingsView, c: *ui.Context, store: *Store, app: ?*myzig.App) void {
+        s.backup.view(c, store);
         const d = ui.dialog(c, &s.dialog, .{ .width = .{ .px = 460 } }) orelse return;
         defer d.end();
         ui.text(c, "Settings", .{ .size = 16, .weight = .bold });
@@ -76,6 +85,37 @@ pub const SettingsView = struct {
             const f = form.field("Terminal colors", .{});
             if (ui.select(c, &prefs.terminal, &store_mod.terminal_themes, &s.terminal_box, .{ .width = .{ .px = 240 } }).changed) changed = true;
             terminalPreview(c, prefs.terminal);
+            f.end();
+        }
+        {
+            const f = form.field("Backup", .{});
+            ui.row(c, .{ .gap = 8 });
+            if (ui.button(c, "Back Up…", .{ .size = 12 }).clicked) {
+                s.dialog.close();
+                s.backup.startSave();
+            }
+            if (ui.button(c, "Restore…", .{ .size = 12 }).clicked) {
+                s.dialog.close();
+                s.backup.startRestore();
+            }
+            ui.end(c);
+            f.end();
+        }
+        {
+            const f = form.field("Connection", .{});
+            if (ui.checkbox(c, "Reconnect by itself when the connection drops", &prefs.auto_reconnect)) changed = true;
+            f.end();
+        }
+        {
+            const f = form.field("Logs", .{});
+            if (ui.checkbox(c, "Write each terminal's output to a text file", &prefs.log_sessions)) changed = true;
+            var buf: [1100]u8 = undefined;
+            if (logsDir(&buf)) |dir| {
+                ui.row(c, .{ .gap = 6, .align_items = .center });
+                ui.text(c, dir, .{ .size = 11, .color = c.theme.muted });
+                if (ui.button(c, "Open Folder", .{ .size = 11, .variant = .ghost }).clicked) openLogsFolder();
+                ui.end(c);
+            }
             f.end();
         }
         form.end();
@@ -137,4 +177,18 @@ test "the first terminal theme follows the app, the others fix both" {
     try std.testing.expect(follow.dark.isDark());
     const fixed = terminalColors(1);
     try std.testing.expectEqual(fixed.light.background, fixed.dark.background);
+}
+
+/// Where terminals log: a folder in the home folder.
+pub fn logsDir(buf: []u8) ?[]const u8 {
+    const home = @import("keys.zig").home orelse return null;
+    return std.fmt.bufPrint(buf, "{s}{c}{s}", .{ home, std.fs.path.sep, @import("session_log.zig").folder_name }) catch null;
+}
+
+/// Opens the logs folder, made first if there isn't one yet.
+pub fn openLogsFolder() void {
+    var buf: [1100]u8 = undefined;
+    const dir = logsDir(&buf) orelse return;
+    std.Io.Dir.cwd().createDirPath(std.Io.Threaded.global_single_threaded.io(), dir) catch {};
+    _ = myzig.shell.openPath(dir);
 }

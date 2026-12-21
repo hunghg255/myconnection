@@ -137,6 +137,8 @@ pub const Browser = struct {
     failure: ?[]u8 = null,
     /// Something changed on disk: list again.
     changed: bool = false,
+    /// The login's own folder on the server, once known; in `gpa`.
+    home: ?[]u8 = null,
 
     /// Starts it. It must not move.
     pub fn create(gpa: std.mem.Allocator, io: Io, link: ?Link) !*Browser {
@@ -160,6 +162,7 @@ pub const Browser = struct {
         b.queue.deinit(b.gpa);
         if (b.listing) |*l| l.deinit();
         if (b.failure) |f| b.gpa.free(f);
+        if (b.home) |h| b.gpa.free(h);
         b.gpa.destroy(b);
     }
 
@@ -226,6 +229,16 @@ pub const Browser = struct {
         return b.failure;
     }
 
+    /// The login's own folder on the server, into `buf`, once known.
+    pub fn homeDir(b: *Browser, buf: []u8) ?[]const u8 {
+        b.lock.lockUncancelable(b.io);
+        defer b.lock.unlock(b.io);
+        const h = b.home orelse return null;
+        if (h.len > buf.len) return null;
+        @memcpy(buf[0..h.len], h);
+        return buf[0..h.len];
+    }
+
     pub fn takeChanged(b: *Browser) bool {
         b.lock.lockUncancelable(b.io);
         defer b.lock.unlock(b.io);
@@ -281,9 +294,14 @@ pub const Browser = struct {
             .home => |fallback| {
                 var arena: std.heap.ArenaAllocator = .init(b.gpa);
                 defer arena.deinit();
-                const start = if (fallback.len > 0)
-                    fallback
-                else if (fs) |f| try f.home(arena.allocator()) else fallback;
+                const home: ?[]u8 = if (fs) |f| f.home(arena.allocator()) catch |err| if (fallback.len > 0) null else return err else null;
+                if (home) |h| if (b.gpa.dupe(u8, h)) |own| {
+                    b.lock.lockUncancelable(b.io);
+                    defer b.lock.unlock(b.io);
+                    if (b.home) |old| b.gpa.free(old);
+                    b.home = own;
+                } else |_| {};
+                const start = if (fallback.len > 0) fallback else home orelse fallback;
                 try b.doList(fs, start);
             },
             .list => |path| try b.doList(fs, path),
