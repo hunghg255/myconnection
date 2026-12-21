@@ -75,6 +75,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 3 and std.mem.eql(u8, args[3], "stall")) return stall(x);
     if (args.len > 3 and std.mem.eql(u8, args[3], "jump")) return jumpHost(x);
     if (args.len > 3 and std.mem.eql(u8, args[3], "otp")) return twoFactor(x);
+    if (args.len > 3 and std.mem.eql(u8, args[3], "keys")) return keyLogin(x);
     if (args.len > 3 and std.mem.eql(u8, args[3], "denied")) return deniedTrees(x);
     if (args.len > 4 and std.mem.eql(u8, args[3], "seaweed")) {
         const port = try std.fmt.parseInt(u16, args[4], 10);
@@ -158,6 +159,10 @@ fn keyLogin(x: Ctx) !void {
         .{ .name = "k_ec" },
         .{ .name = "k_rsa" },
         .{ .name = "k_rsa_enc", .pass = "pw" },
+        // PuTTY's files of the same keys.
+        .{ .name = "k_ed_enc.ppk", .pass = "pp word" },
+        .{ .name = "k_ec.ppk" },
+        .{ .name = "k_rsa_enc_v2.ppk", .pass = "pp word" },
     };
     for (authorized) |k| {
         var key = try loadKey(x, k.name, k.pass);

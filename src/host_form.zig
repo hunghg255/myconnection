@@ -179,7 +179,7 @@ pub const HostForm = struct {
             ui.end(c);
             if (ui.button(c, "Browse…", .{ .size = 12, .icon = "folder" }).clicked) f.browse(gpa);
             ui.end(c);
-            ui.text(c, "Ed25519, ECDSA or RSA, as ssh-keygen writes it (or a PEM .pem file). The server needs its .pub half in ~/.ssh/authorized_keys.", .{ .size = 11, .color = th.muted, .wrap = true });
+            ui.text(c, "Ed25519, ECDSA or RSA, as ssh-keygen writes it, a PEM .pem or a PuTTY .ppk. The server needs its .pub half in ~/.ssh/authorized_keys.", .{ .size = 11, .color = th.muted, .wrap = true });
         }
         if (f.protocol == 0) f.jumpRow(c, store);
         var g_submitted = false;

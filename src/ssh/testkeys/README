@@ -1,3 +1,4 @@
 Keys made with ssh-keygen and openssl for the tests in userkey_test.zig and
 tools/e2e_ssh.zig, and for nothing else: they are public, so never authorize
-them on a real server. Passphrases: k_ed_enc "pass phrase", k_rsa_enc "pw".
+them on a real server. Passphrases: k_ed_enc "pass phrase", k_rsa_enc "pw", the encrypted .ppk files
+"pp word". The .ppk files are PuTTYgen's, from the keys of the same name.

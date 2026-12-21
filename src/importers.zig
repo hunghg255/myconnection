@@ -27,15 +27,12 @@ pub const Result = struct {
     found: usize,
     added: usize,
     skipped: usize,
-    /// Of those added, how many have a PuTTY key (.ppk), which needs converting.
-    ppk: usize = 0,
 };
 
 /// Saves the sessions the store hasn't got, in `group` unless they bring
 /// their own.
 pub fn save(store: *Store, found: Found, group: []const u8) Result {
     var added: usize = 0;
-    var ppk: usize = 0;
     for (found.sessions) |s| {
         const user = if (s.user.len > 0) s.user else "root";
         if (store.hasHost(s.host, s.port, user)) continue;
@@ -49,9 +46,8 @@ pub fn save(store: *Store, found: Found, group: []const u8) Result {
             .key_path = s.key,
         }) catch continue;
         added += 1;
-        if (std.ascii.endsWithIgnoreCase(s.key, ".ppk")) ppk += 1;
     }
-    return .{ .found = found.sessions.len, .added = added, .skipped = found.skipped, .ppk = ppk };
+    return .{ .found = found.sessions.len, .added = added, .skipped = found.skipped };
 }
 
 // PuTTY

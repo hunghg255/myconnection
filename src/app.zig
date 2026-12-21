@@ -444,7 +444,7 @@ pub const App = struct {
         } else if (r.added == 0) {
             _ = a.toasts.add(.{ .title = "Nothing new to import", .description = std.fmt.allocPrint(al, "{d} SSH sessions in {s}, all saved already.{s}", .{ r.found, source, others }) catch "" });
         } else {
-            _ = a.toasts.add(.{ .title = std.fmt.allocPrint(al, "Imported {d} hosts", .{r.added}) catch "Imported", .description = std.fmt.allocPrint(al, "From {s}. Each asks for its password the first time.{s}{s}", .{ source, if (r.ppk > 0) " Convert the .ppk keys with PuTTYgen (Conversions, Export OpenSSH key) and choose them in the host's settings." else "", others }) catch "", .kind = .success });
+            _ = a.toasts.add(.{ .title = std.fmt.allocPrint(al, "Imported {d} hosts", .{r.added}) catch "Imported", .description = std.fmt.allocPrint(al, "From {s}. Each asks for its password the first time.{s}", .{ source, others }) catch "", .kind = .success });
         }
     }
 

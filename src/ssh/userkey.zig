@@ -1,7 +1,7 @@
 //! A user's private key, for public key authentication (RFC 4252 section 7):
 //! read from OpenSSH's file format (`ssh-keygen`'s, encrypted with a
-//! passphrase or not) or from a PEM RSA key (`BEGIN RSA PRIVATE KEY`, as
-//! cloud providers hand out), and signing with it.
+//! passphrase or not), from a PEM RSA key (`BEGIN RSA PRIVATE KEY`, as
+//! cloud providers hand out) or from PuTTY's .ppk, and signing with it.
 //!
 //! Ed25519, ECDSA P-256 and P-384, and RSA from 2048 to 4096 bits, signing
 //! with SHA-2 (`rsa-sha2-512`, `rsa-sha2-256`): SHA-1's `ssh-rsa` is not
@@ -10,6 +10,7 @@ const std = @import("std");
 const crypto = std.crypto;
 const wire = @import("wire.zig");
 const der = @import("userkey_der.zig");
+const ppk = @import("userkey_ppk.zig");
 const Ed25519 = crypto.sign.Ed25519;
 const EcdsaP256 = crypto.sign.ecdsa.EcdsaP256Sha256;
 const EcdsaP384 = crypto.sign.ecdsa.EcdsaP384Sha384;
@@ -21,8 +22,7 @@ pub const Error = error{
     /// It needs a passphrase, and none was given.
     KeyEncrypted,
     WrongPassphrase,
-    /// Not a private key this reads: a public key, PuTTY's .ppk, an encrypted
-    /// PEM key.
+    /// Not a private key this reads: a public key, an encrypted PEM key.
     UnsupportedKeyFormat,
     UnsupportedKeyType,
     BadKey,
@@ -195,6 +195,7 @@ fn unarmor(gpa: std.mem.Allocator, text: []const u8, begin: []const u8, end: []c
 /// Reads the key in `text`, a key file's contents. `passphrase` is needed
 /// when the file is encrypted.
 pub fn parse(gpa: std.mem.Allocator, text: []const u8, passphrase: []const u8) Error!Key {
+    if (std.mem.startsWith(u8, std.mem.trimStart(u8, text, "\xef\xbb\xbf \r\n"), ppk.magic)) return ppk.parse(gpa, text, passphrase);
     if (std.mem.indexOf(u8, text, "-----BEGIN RSA PRIVATE KEY-----") != null) {
         const bytes = unarmor(gpa, text, "-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----") catch |e| return e;
         defer {
@@ -299,7 +300,15 @@ fn trimZeros(v: []const u8) []const u8 {
     return x;
 }
 
-fn rsaKey(parts: der.RsaParts, comment: []const u8) Error!Key {
+/// `key` with its comment and public blob filled in.
+pub fn finish(key_in: Key, comment: []const u8) Error!Key {
+    var key = key_in;
+    key.comment_len = copy(&key.comment, comment);
+    try key.writePublic();
+    return key;
+}
+
+pub fn rsaKey(parts: der.RsaParts, comment: []const u8) Error!Key {
     const n = trimZeros(parts.n);
     const e = trimZeros(parts.e);
     const d = trimZeros(parts.d);

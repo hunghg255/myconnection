@@ -7,7 +7,8 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
   nằm trong kho bí mật của hệ thống (Windows Credential Manager), không nằm
   trong file cấu hình.
 - **Đăng nhập bằng SSH key:** Ed25519, ECDSA (P-256, P-384) và RSA 2048–4096
-  bit, file của `ssh-keygen` (có hoặc không passphrase) hoặc file PEM `.pem`.
+  bit, file của `ssh-keygen` (có hoặc không passphrase), file PEM `.pem` hoặc
+  file PuTTY `.ppk` (bản 2 và 3, có hoặc không passphrase).
   Để trống đường dẫn thì app thử `id_ed25519`, `id_ecdsa`, `id_rsa` trong
   `~/.ssh`, như lệnh `ssh`.
 - **SSH agent:** dùng key trong `ssh-agent` (`SSH_AUTH_SOCK`), Pageant hoặc
@@ -31,7 +32,7 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
   (registry trên Windows, `~/.putty/sessions` trên Linux); không có thì chọn
   file `.reg` export từ regedit (`HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions`).
   *Import from MobaXterm…* đọc `MobaXterm.ini` hoặc file `.mxtsessions`, giữ
-  thư mục bookmark làm group. Chỉ lấy session SSH; mật khẩu không import.
+  thư mục bookmark làm group. Chỉ lấy session SSH; mật khẩu không import, key `.ppk` dùng được luôn.
 - **Jump host (`ssh -J`):** vào server nằm sau bastion. Chọn bastion (một host
   SSH đã lưu) ở ô **Jump host** trong form; terminal, file, monitor và tunnel
   đều đi qua nó. Import từ `~/.ssh/config` đọc cả `ProxyJump` (một chặng).
@@ -152,9 +153,7 @@ Danh sách host nằm ở `%APPDATA%\myconnection\hosts.json`.
 
 ## Chưa có
 
-- Agent forwarding (`ssh -A`). File PuTTY `.ppk` (chuyển bằng PuTTYgen:
-  Conversions → Export OpenSSH key, hoặc nạp vào Pageant rồi chọn **Agent**),
-  file PEM có mã hoá. Key FIDO (`-sk`) và certificate chỉ dùng được qua agent.
+- Agent forwarding (`ssh -A`). File PEM có mã hoá. Key FIDO (`-sk`) và certificate chỉ dùng được qua agent.
 - FTPS. Jump host nhiều chặng (`ProxyJump a,b`) và `ProxyCommand`. Rule forwarding không đọc từ `~/.ssh/config`.
 - Thuật toán cũ dùng SHA-1 (`ssh-rsa`), và host key RSA trên 4096 bit.
 
