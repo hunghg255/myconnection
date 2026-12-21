@@ -44,6 +44,16 @@ pub const App = struct {
     unsaved_tab: ?*Session = null,
     /// The session whose host key the dialog asks about.
     key_session: u64 = 0,
+    /// A server's questions in a login, and the fields that answer them.
+    qa_dialog: ui.OverlayState = .{},
+    qa_session: u64 = 0,
+    qa_serial: u64 = 0,
+    qa_fields: [16]ui.TextBuffer = @splat(.{}),
+    /// The first field, to take the keyboard when the questions come.
+    qa_first: ui.Handle = .{},
+    /// Until when to keep asking for that focus: opening clears the focus,
+    /// and a dialog closing just before gives its own back when it's gone.
+    qa_focus_until: f64 = 0,
     toasts: ui.Toasts = .{},
     palette: ui.CommandState = .{},
     snippets: snippets_mod.SnippetsView = .{},
@@ -118,20 +128,33 @@ pub const App = struct {
         } else a.prompt.start(h);
     }
 
+    /// A saved secret, or null; the caller wipes and frees it.
+    fn secret(a: *App, account: []const u8) ?[]u8 {
+        return myzig.secrets.get(a.gpa, store_mod.secret_service, account) catch null;
+    }
+
+    fn wipe(a: *App, s: ?[]u8) void {
+        const x = s orelse return;
+        std.crypto.secureZero(u8, x);
+        a.gpa.free(x);
+    }
+
     fn openWith(a: *App, h: Host, password: []const u8) void {
-        // A jump host is another saved host, with its own saved secret.
+        // A jump host is another saved host, with its own saved secrets.
         var jump: ?session_mod.JumpHost = null;
+        var buf: [40]u8 = undefined;
         var jump_secret: ?[]u8 = null;
-        defer if (jump_secret) |j| {
-            std.crypto.secureZero(u8, j);
-            a.gpa.free(j);
-        };
+        var jump_otp: ?[]u8 = null;
+        defer a.wipe(jump_secret);
+        defer a.wipe(jump_otp);
         if (h.protocol == .ssh and h.jump_host != 0) if (a.store.find(h.jump_host)) |j| {
-            var buf: [32]u8 = undefined;
-            jump_secret = myzig.secrets.get(a.gpa, store_mod.secret_service, j.secretAccount(&buf)) catch null;
-            jump = .{ .host = j.*, .secret = jump_secret orelse "" };
+            jump_secret = a.secret(j.secretAccount(&buf));
+            jump_otp = a.secret(j.otpAccount(&buf));
+            jump = .{ .host = j.*, .secret = jump_secret orelse "", .otp = jump_otp orelse "" };
         };
-        const s = Session.create(a.gpa, a.io, a.next_session, h, password, jump) catch |err| {
+        const otp = if (h.protocol == .ssh) a.secret(h.otpAccount(&buf)) else null;
+        defer a.wipe(otp);
+        const s = Session.create(a.gpa, a.io, a.next_session, h, password, otp orelse "", jump) catch |err| {
             _ = a.toasts.add(.{ .title = "Couldn't connect", .description = @errorName(err), .kind = .@"error" });
             return;
         };
@@ -265,6 +288,7 @@ pub const App = struct {
             else => {},
         }
         a.hostKeyDialog(c);
+        a.questionsDialog(c);
         a.settings.view(c, &a.store, a.platform);
         a.snippets.view(c, &a.store);
         a.tunnels.dialogs(c, &a.store, a.sessions.items);
@@ -581,7 +605,7 @@ pub const App = struct {
     }
 
     fn anyDialogOpen(a: *const App) bool {
-        return a.form.dialog.open or a.prompt.dialog.open or a.delete_alert.open or a.key_alert.open or a.unsaved_alert.open or
+        return a.form.dialog.open or a.prompt.dialog.open or a.delete_alert.open or a.key_alert.open or a.unsaved_alert.open or a.qa_dialog.open or
             a.palette.overlay.open or a.tunnels.anyOpen() or a.key_setup.dialog.open or a.snippets.dialog.open or a.snippets.list.open or a.settings.dialog.open;
     }
 
@@ -649,6 +673,82 @@ pub const App = struct {
             .chosen => |b| s.answerKey(&a.store, b == trust_button),
             .dismissed => s.answerKey(&a.store, false),
         }
+    }
+
+    fn clearAnswers(a: *App) void {
+        for (&a.qa_fields) |*f| {
+            std.crypto.secureZero(u8, &f.buf);
+            f.set("");
+        }
+    }
+
+    /// What a server asks in a login beyond the password and a saved
+    /// secret's code: a code to type, a question, one field each.
+    fn questionsDialog(a: *App, c: *ui.Context) void {
+        var asking: ?*Session = null;
+        var q: *const session_mod.Questions = undefined;
+        for (a.sessions.items) |s| if (s.pendingQuestions()) |x| {
+            asking = s;
+            q = x;
+            break;
+        };
+        const s = asking orelse {
+            if (a.qa_dialog.open) a.qa_dialog.close();
+            return;
+        };
+        if (a.qa_session != s.id or a.qa_serial != q.serial) {
+            a.qa_session = s.id;
+            a.qa_serial = q.serial;
+            a.clearAnswers();
+            a.qa_dialog.show();
+            a.qa_focus_until = c.time + 0.6;
+        } else if (!a.qa_dialog.open) {
+            // Closed with Escape or a click outside: the user gave up.
+            s.answerQuestions(null);
+            a.clearAnswers();
+            return;
+        }
+        const th = c.theme;
+        const d = ui.dialog(c, &a.qa_dialog, .{ .width = .{ .px = 420 } }) orelse return;
+        defer d.end();
+        if (c.time < a.qa_focus_until and !a.qa_first.focused(c)) {
+            a.qa_first.focus();
+            c.frameIn(0.05);
+        }
+        const title = std.mem.trim(u8, q.name, " \r\n");
+        ui.text(c, if (title.len > 0) title else "The server asks", .{ .size = 15, .weight = .semibold });
+        ui.text(c, c.print("{s} ({s})", .{ s.name, q.address }), .{ .size = 11, .color = th.muted });
+        const info = std.mem.trim(u8, q.instruction, " \r\n");
+        if (info.len > 0) ui.text(c, info, .{ .size = 12, .wrap = true });
+        var submitted = false;
+        const n = @min(q.items.len, a.qa_fields.len);
+        for (q.items[0..n], 0..) |item, i| {
+            ui.keyed(c, i);
+            const label = std.mem.trim(u8, item.text, " \r\n");
+            ui.column(c, .{ .width = .fill, .gap = 3 });
+            ui.text(c, if (label.len > 0) label else "Answer", .{ .size = 11, .color = th.muted });
+            // The field's box is the next node built.
+            const node = c.nodes.items.len;
+            const r = ui.textField(c, &a.qa_fields[i], .{ .width = .fill, .size = 13, .password = !item.echo, .label = if (label.len > 0) label else "Answer" });
+            if (i == 0 and node < c.nodes.items.len) a.qa_first.bindId(c, c.nodes.items[node].id);
+            ui.end(c);
+            if (r.submitted and i + 1 == n) submitted = true;
+        }
+        if (n == 0) ui.text(c, "Nothing to answer: continue.", .{ .size = 12, .color = th.muted });
+        ui.text(c, "A code from your authenticator app, or what the server's login asks. Add the host's 2FA secret to have codes filled in.", .{ .size = 11, .color = th.muted, .wrap = true });
+        ui.row(c, .{ .width = .fill, .gap = 8, .justify = .end });
+        const cancel = ui.button(c, "Cancel", .{ .size = 12 }).clicked;
+        const go = ui.button(c, "Continue", .{ .size = 12, .variant = .primary }).clicked;
+        ui.end(c);
+        if (cancel) {
+            s.answerQuestions(null);
+        } else if (go or submitted) {
+            var answers: [16][]const u8 = undefined;
+            for (0..n) |i| answers[i] = a.qa_fields[i].text();
+            s.answerQuestions(answers[0..n]);
+        } else return;
+        a.qa_dialog.close();
+        a.clearAnswers();
     }
 
     /// Files dropped on the window go up to the folder the tab shows.

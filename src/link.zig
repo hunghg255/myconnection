@@ -70,6 +70,8 @@ pub fn describe(err: anyerror) []const u8 {
         error.AgentEmpty => "The SSH agent holds no key this app can use. Add one with ssh-add, or load it in Pageant.",
         error.AgentRefused => "The SSH agent wouldn't sign: it may have asked you to confirm, or to touch a hardware key.",
         error.BadAgentReply => "The SSH agent's reply didn't make sense.",
+        error.AuthCancelled => "You closed the server's question, so the login stopped.",
+        error.MoreAuthNeeded => "The server took the key but wants more, such as a verification code. Add the host's 2FA secret, or answer when it asks.",
         error.PasswordExpired => "The server says this password has expired. Change it from another client.",
         error.ConnectionRefused => "Nothing is listening at that address and port.",
         error.UnknownHostName, error.NameServerFailure, error.HostLacksNetworkAddresses, error.InvalidHostName, error.NoAddressReturned => "That host name can't be found.",

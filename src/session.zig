@@ -49,7 +49,34 @@ pub const KeyPrompt = struct {
 };
 
 /// A jump host to go through (`ssh -J`): a saved SSH host and its secret.
-pub const JumpHost = struct { host: Host, secret: []const u8 };
+pub const JumpHost = struct {
+    host: Host,
+    secret: []const u8,
+    /// Its one-time codes' secret, as base32; empty for none.
+    otp: []const u8 = "",
+};
+
+/// The bytes of a one-time codes' secret from its base32 text, in `gpa`;
+/// empty for none, or for text that isn't base32.
+fn decodeOtp(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
+    var buf: [128]u8 = undefined;
+    const key = ssh.totp.decodeSecret(text, &buf) catch return gpa.alloc(u8, 0);
+    defer std.crypto.secureZero(u8, &buf);
+    return gpa.dupe(u8, key);
+}
+
+/// Questions a server asks in a login (keyboard-interactive), waiting for
+/// the user. Its text lives in `arena`.
+pub const Questions = struct {
+    arena: std.heap.ArenaAllocator,
+    /// Whose: `host:port`, the session's or its jump host's.
+    address: []const u8,
+    name: []const u8,
+    instruction: []const u8,
+    items: []ssh.Question,
+    /// Counts the sets asked in a session, to tell one from the next.
+    serial: u64,
+};
 
 /// What logging in to one SSH server takes; the strings are the session's.
 const Login = struct {
@@ -61,8 +88,10 @@ const Login = struct {
     password: []u8,
     auth: store_mod.Auth,
     key_path: []u8,
+    /// The one-time codes' secret's bytes; empty for none.
+    otp: []u8,
 
-    fn init(gpa: std.mem.Allocator, h: Host, secret: []const u8) !Login {
+    fn init(gpa: std.mem.Allocator, h: Host, secret: []const u8, otp: []const u8) !Login {
         return .{
             .name = try gpa.dupe(u8, h.label()),
             .address = try std.fmt.allocPrint(gpa, "{s}:{d}", .{ h.host, h.port }),
@@ -72,12 +101,14 @@ const Login = struct {
             .password = try gpa.dupe(u8, secret),
             .auth = h.auth,
             .key_path = try gpa.dupe(u8, h.key_path),
+            .otp = try decodeOtp(gpa, otp),
         };
     }
 
     fn deinit(l: *Login, gpa: std.mem.Allocator) void {
         std.crypto.secureZero(u8, l.password);
-        for ([_][]u8{ l.name, l.address, l.host, l.user, l.password, l.key_path }) |b| gpa.free(b);
+        std.crypto.secureZero(u8, l.otp);
+        for ([_][]u8{ l.name, l.address, l.host, l.user, l.password, l.key_path, l.otp }) |b| gpa.free(b);
     }
 };
 
@@ -133,6 +164,14 @@ pub const Session = struct {
     shell: ?*ssh.Channel = null,
     prompt: ?KeyPrompt = null,
     answer: ?bool = null,
+    /// A server's questions, and the user's answers (null: gave up), under
+    /// `lock`.
+    questions: ?Questions = null,
+    replies: ?[][]u8 = null,
+    replied: bool = false,
+    questions_serial: u64 = 0,
+    /// The one-time codes' secret's bytes; empty for none.
+    otp: []u8 = &.{},
     /// Closing it: whatever the thread still asks is answered no.
     abandoned: bool = false,
 
@@ -144,7 +183,7 @@ pub const Session = struct {
     /// The rules that start with the host were looked at, this connection.
     tunnels_started: bool = false,
 
-    pub fn create(gpa: std.mem.Allocator, io: Io, id: u64, h: Host, password: []const u8, jump: ?JumpHost) !*Session {
+    pub fn create(gpa: std.mem.Allocator, io: Io, id: u64, h: Host, password: []const u8, otp: []const u8, jump: ?JumpHost) !*Session {
         const s = try gpa.create(Session);
         errdefer gpa.destroy(s);
         s.* = .{
@@ -164,8 +203,9 @@ pub const Session = struct {
             .key_path = try gpa.dupe(u8, h.key_path),
             .mode = if (h.protocol == .ssh) .terminal else .files,
         };
+        if (h.protocol == .ssh) s.otp = try decodeOtp(gpa, otp);
         if (jump) |j| if (h.protocol == .ssh) {
-            s.jump = try Login.init(gpa, j.host, j.secret);
+            s.jump = try Login.init(gpa, j.host, j.secret, j.otp);
         };
         s.startThread();
         return s;
@@ -221,6 +261,8 @@ pub const Session = struct {
         if (s.jump) |*j| j.deinit(s.gpa);
         std.crypto.secureZero(u8, s.password);
         s.gpa.free(s.password);
+        std.crypto.secureZero(u8, s.otp);
+        s.gpa.free(s.otp);
         s.gpa.free(s.name);
         s.gpa.free(s.address);
         s.gpa.free(s.host);
@@ -290,7 +332,7 @@ pub const Session = struct {
                         else => err,
                     });
                 }
-                var target: Login = .{ .name = s.name, .address = s.address, .host = s.host, .port = s.port, .user = s.user, .password = s.password, .auth = s.auth, .key_path = s.key_path };
+                var target: Login = .{ .name = s.name, .address = s.address, .host = s.host, .port = s.port, .user = s.user, .password = s.password, .auth = s.auth, .key_path = s.key_path, .otp = s.otp };
                 out.* = try s.login(&target, via);
                 shell.* = try TermTab.openShell(out.*.?);
             },
@@ -328,6 +370,8 @@ pub const Session = struct {
             .password = if (l.auth == .password) l.password else "",
             .keys = ids.items,
             .verifier = .{ .ctx = s, .func = verifyHostKey },
+            .prompter = .{ .ctx = s, .func = askUser },
+            .totp = l.otp,
         };
         if (via) |ch| return ssh.Conn.connectVia(s.gpa, s.io, ch, opts);
         return ssh.Conn.connect(s.gpa, s.io, opts);
@@ -378,6 +422,87 @@ pub const Session = struct {
         while (s.answer == null and !s.abandoned) s.cond.waitUncancelable(s.io, &s.lock);
         s.prompt = null;
         return !s.abandoned and s.answer.?;
+    }
+
+    /// On the connection's reading task: the server's questions, for the
+    /// main thread to show; waits for the answers.
+    fn askUser(ctx: ?*anyopaque, gpa: std.mem.Allocator, ch: ssh.Challenge) ?[][]u8 {
+        const s: *Session = @ptrCast(@alignCast(ctx.?));
+        var q: Questions = .{ .arena = .init(s.gpa), .address = "", .name = "", .instruction = "", .items = &.{}, .serial = 0 };
+        defer q.arena.deinit();
+        const a = q.arena.allocator();
+        q.address = a.dupe(u8, s.checking) catch return null;
+        q.name = a.dupe(u8, ch.name) catch return null;
+        q.instruction = a.dupe(u8, ch.instruction) catch return null;
+        q.items = a.alloc(ssh.Question, ch.questions.len) catch return null;
+        for (q.items, ch.questions) |*d, src| d.* = .{ .text = a.dupe(u8, src.text) catch return null, .echo = src.echo };
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        s.questions_serial += 1;
+        q.serial = s.questions_serial;
+        s.questions = q;
+        s.replied = false;
+        s.replies = null;
+        wake.post();
+        while (!s.replied and !s.abandoned) s.cond.waitUncancelable(s.io, &s.lock);
+        s.questions = null;
+        const got = s.replies;
+        s.replies = null;
+        if (s.abandoned) {
+            if (got) |list| freeReplies(s.gpa, list);
+            return null;
+        }
+        // The connection frees them with its allocator, which is `s.gpa`.
+        _ = gpa;
+        return got;
+    }
+
+    fn freeReplies(gpa: std.mem.Allocator, list: [][]u8) void {
+        for (list) |r| {
+            std.crypto.secureZero(u8, r);
+            gpa.free(r);
+        }
+        gpa.free(list);
+    }
+
+    /// The questions to ask the user, if any. Main thread; good until it
+    /// answers them.
+    pub fn pendingQuestions(s: *Session) ?*const Questions {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        if (s.replied) return null;
+        return if (s.questions) |*q| q else null;
+    }
+
+    /// The user's answers, one per question; null when they gave up. Main
+    /// thread.
+    pub fn answerQuestions(s: *Session, answers: ?[]const []const u8) void {
+        var list: ?[][]u8 = null;
+        if (answers) |given| copy: {
+            const out = s.gpa.alloc([]u8, given.len) catch break :copy;
+            var n: usize = 0;
+            for (given) |g| {
+                out[n] = s.gpa.dupe(u8, g) catch {
+                    for (out[0..n]) |r| {
+                        std.crypto.secureZero(u8, r);
+                        s.gpa.free(r);
+                    }
+                    s.gpa.free(out);
+                    break :copy;
+                };
+                n += 1;
+            }
+            list = out;
+        }
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        if (s.questions == null) {
+            if (list) |l| freeReplies(s.gpa, l);
+            return;
+        }
+        s.replies = list;
+        s.replied = true;
+        s.cond.broadcast(s.io);
     }
 
     /// The user's word on the host key. Main thread.

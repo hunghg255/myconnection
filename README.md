@@ -13,6 +13,11 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
 - **SSH agent:** dùng key trong `ssh-agent` (`SSH_AUTH_SOCK`), Pageant hoặc
   service OpenSSH Authentication Agent của Windows. Private key không rời agent;
   key phần cứng (`-sk`) và certificate mà agent giữ cũng dùng được.
+- **2FA (mã xác minh):** server hỏi thêm (Google Authenticator, Duo, OTP…) thì
+  app hiện hộp thoại với đúng câu hỏi của server. Dán secret base32 vào ô
+  **2FA secret** trong form thì app tự tính mã TOTP và trả lời, không cần mở
+  điện thoại; secret nằm trong credential store của hệ thống. Kết hợp được
+  key + mã (`AuthenticationMethods publickey,keyboard-interactive`).
 - **Jump host (`ssh -J`):** vào server nằm sau bastion. Chọn bastion (một host
   SSH đã lưu) ở ô **Jump host** trong form; terminal, file, monitor và tunnel
   đều đi qua nó. Import từ `~/.ssh/config` đọc cả `ProxyJump` (một chặng).

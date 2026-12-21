@@ -15,6 +15,7 @@ const Io = std.Io;
 const net = Io.net;
 const wire = @import("wire.zig");
 const userkey = @import("userkey.zig");
+const totp = @import("totp.zig");
 const cipher = @import("cipher.zig");
 const kex = @import("kex.zig");
 const hostkey = @import("hostkey.zig");
@@ -76,6 +77,28 @@ pub const Verifier = struct {
     func: *const fn (ctx: ?*anyopaque, info: HostKeyInfo) bool,
 };
 
+/// A question a server asks in a keyboard-interactive round.
+pub const Question = struct {
+    text: []const u8,
+    /// The answer may show as it's typed (not a password or a code).
+    echo: bool,
+};
+
+pub const Challenge = struct {
+    name: []const u8,
+    instruction: []const u8,
+    questions: []const Question,
+};
+
+/// Asks the user what the server asks. May wait for the user: the
+/// handshake's timer stands still meanwhile.
+pub const Prompter = struct {
+    ctx: ?*anyopaque = null,
+    /// One answer per question, allocated with `gpa` (wiped and freed by
+    /// the connection); null when the user gave up.
+    func: *const fn (ctx: ?*anyopaque, gpa: std.mem.Allocator, ch: Challenge) ?[][]u8,
+};
+
 pub const Options = struct {
     host: []const u8,
     port: u16 = 22,
@@ -85,6 +108,12 @@ pub const Options = struct {
     /// With keys, an empty password means none.
     keys: []const userkey.Identity = &.{},
     verifier: Verifier,
+    /// Asks the user what keyboard-interactive rounds ask that the password
+    /// and `totp` don't answer. Without one, every question gets the password.
+    prompter: ?Prompter = null,
+    /// The shared secret of one-time codes (its bytes, not base32): answers
+    /// a question for a verification code.
+    totp: []const u8 = "",
     /// Seconds between keepalives; 0 for none.
     keepalive: u32 = 30,
     /// What the handshake may take, the user's answers aside.
@@ -99,6 +128,10 @@ pub const Error = error{
     AuthFailed,
     /// The server took none of the keys, and there was no password to try.
     KeyRefused,
+    /// The user closed a question the server asked.
+    AuthCancelled,
+    /// The server took a first method but wants another this side can't give.
+    MoreAuthNeeded,
     PasswordExpired,
     ProtocolError,
     BadVersion,
@@ -208,6 +241,9 @@ pub const Conn = struct {
     last_recv_ms: i64 = 0,
     in_handshake: bool = true,
     waiting_user: bool = false,
+    /// The methods the server last said may go on, from a failure.
+    methods_buf: [512]u8 = undefined,
+    methods_len: usize = 0,
     handshake_start_ms: i64 = 0,
     /// The jump host's channel this runs over, if any.
     via: ?ChannelPipe = null,
@@ -530,6 +566,28 @@ pub const Conn = struct {
         }
     }
 
+    const AuthReply = enum { success, failure, partial };
+
+    /// The answer to a request: a failure's methods are kept for the next.
+    fn authReply(c: *Conn, p: []const u8) !AuthReply {
+        switch (p[0]) {
+            msg.userauth_success => return .success,
+            msg.userauth_failure => {
+                var r: wire.Reader = .{ .buf = p[1..] };
+                const listed = try r.string();
+                const partial = try r.boolean();
+                c.methods_len = @min(listed.len, c.methods_buf.len);
+                @memcpy(c.methods_buf[0..c.methods_len], listed[0..c.methods_len]);
+                return if (partial) .partial else .failure;
+            },
+            else => return error.ProtocolError,
+        }
+    }
+
+    fn offered(c: *const Conn, method: []const u8) bool {
+        return wire.listHas(c.methods_buf[0..c.methods_len], method);
+    }
+
     fn authenticate(c: *Conn) !void {
         {
             var w = wire.Writer.init(c.gpa);
@@ -543,36 +601,63 @@ pub const Conn = struct {
 
         // "none" lists the methods the server takes.
         try c.sendAuthRequest("none", null);
-        const first = try c.nextAuthPacket();
-        if (first[0] == msg.userauth_success) return;
-        if (first[0] != msg.userauth_failure) return error.ProtocolError;
-        var r: wire.Reader = .{ .buf = first[1..] };
-        var methods_buf: [512]u8 = undefined;
-        const listed = try r.string();
-        const n = @min(listed.len, methods_buf.len);
-        @memcpy(methods_buf[0..n], listed[0..n]);
-        const methods = methods_buf[0..n];
+        if (try c.authReply(try c.nextAuthPacket()) == .success) return;
 
-        if (c.opts.keys.len > 0 and wire.listHas(methods, "publickey")) {
-            for (c.opts.keys) |key| {
-                for (key.algorithms) |algo| {
-                    if (try c.tryKey(key, algo)) return;
-                }
+        // Each method once; a partial success (a key, then a code, as with
+        // AuthenticationMethods publickey,keyboard-interactive) goes on to
+        // the methods the server lists then.
+        var tried_keys = false;
+        var tried_password = false;
+        var tried_kbd = false;
+        var partial = false;
+        var rounds: usize = 0;
+        outer: while (rounds < 8) : (rounds += 1) {
+            if (!tried_keys and c.opts.keys.len > 0 and c.offered("publickey")) {
+                tried_keys = true;
+                for (c.opts.keys) |key| for (key.algorithms) |algo| switch (try c.tryKey(key, algo)) {
+                    .success => return,
+                    .partial => {
+                        partial = true;
+                        continue :outer;
+                    },
+                    .failure => {},
+                };
+                continue;
             }
+            if (!tried_password and c.opts.password.len > 0 and c.offered("password")) {
+                tried_password = true;
+                switch (try c.tryPassword()) {
+                    .success => return,
+                    .partial => partial = true,
+                    .failure => {},
+                }
+                continue;
+            }
+            const can_answer = c.opts.password.len > 0 or c.opts.prompter != null or c.opts.totp.len > 0;
+            if (!tried_kbd and can_answer and c.offered("keyboard-interactive")) {
+                tried_kbd = true;
+                const got = c.tryKeyboardInteractive() catch |err| switch (err) {
+                    // A key refused and the question closed: the key is the news.
+                    error.AuthCancelled => return if (tried_keys and c.opts.password.len == 0) error.KeyRefused else err,
+                    else => return err,
+                };
+                switch (got) {
+                    .success => return,
+                    .partial => partial = true,
+                    .failure => {},
+                }
+                continue;
+            }
+            break;
         }
-        if (c.opts.keys.len > 0 and c.opts.password.len == 0) return error.KeyRefused;
-        if (wire.listHas(methods, "password")) {
-            if (try c.tryPassword()) return;
-        }
-        if (wire.listHas(methods, "keyboard-interactive")) {
-            if (try c.tryKeyboardInteractive()) return;
-        }
+        if (partial) return error.MoreAuthNeeded;
+        if (tried_keys and !tried_password and !tried_kbd) return error.KeyRefused;
         return error.AuthFailed;
     }
 
     /// RFC 4252 section 7: signs the session id and the request itself, so
     /// the signature is good for this connection only.
-    fn tryKey(c: *Conn, key: userkey.Identity, algo: []const u8) !bool {
+    fn tryKey(c: *Conn, key: userkey.Identity, algo: []const u8) !AuthReply {
         var w = wire.Writer.init(c.gpa);
         defer w.deinit();
         try w.string(&c.session_id);
@@ -588,12 +673,7 @@ pub const Conn = struct {
         defer c.gpa.free(sig);
         try w.string(sig);
         try c.t.send(w.bytes()[start..]);
-        const p = try c.nextAuthPacket();
-        return switch (p[0]) {
-            msg.userauth_success => true,
-            msg.userauth_failure => false,
-            else => error.ProtocolError,
-        };
+        return c.authReply(try c.nextAuthPacket());
     }
 
     fn sendAuthRequest(c: *Conn, method: []const u8, password: ?[]const u8) !void {
@@ -613,20 +693,17 @@ pub const Conn = struct {
         try c.t.send(w.bytes());
     }
 
-    fn tryPassword(c: *Conn) !bool {
+    fn tryPassword(c: *Conn) !AuthReply {
         try c.sendAuthRequest("password", c.opts.password);
         const p = try c.nextAuthPacket();
-        return switch (p[0]) {
-            msg.userauth_success => true,
-            msg.userauth_failure => false,
-            msg.userauth_60 => error.PasswordExpired,
-            else => error.ProtocolError,
-        };
+        if (p[0] == msg.userauth_60) return error.PasswordExpired;
+        return c.authReply(p);
     }
 
-    /// PAM's usual form of a password: a prompt or two, each answered with
-    /// the password, until the server says.
-    fn tryKeyboardInteractive(c: *Conn) !bool {
+    /// Rounds of questions (PAM's): the password answers a question for
+    /// it, the one-time secret one for a code, each once; the rest go to
+    /// the user. Without a prompter, every question gets the password.
+    fn tryKeyboardInteractive(c: *Conn) !AuthReply {
         {
             var w = wire.Writer.init(c.gpa);
             defer w.deinit();
@@ -638,32 +715,78 @@ pub const Conn = struct {
             try w.string("");
             try c.t.send(w.bytes());
         }
+        var password_sent = false;
+        var code_sent = false;
         var rounds: usize = 0;
-        while (rounds < 8) : (rounds += 1) {
+        while (rounds < 12) : (rounds += 1) {
             const p = try c.nextAuthPacket();
-            switch (p[0]) {
-                msg.userauth_success => return true,
-                msg.userauth_failure => return false,
-                msg.userauth_60 => {},
-                else => return error.ProtocolError,
-            }
+            if (p[0] != msg.userauth_60) return c.authReply(p);
             var r: wire.Reader = .{ .buf = p[1..] };
-            _ = try r.string(); // name
-            _ = try r.string(); // instruction
+            const name = try r.string();
+            const instruction = try r.string();
             _ = try r.string(); // language
-            const prompts = try r.int(u32);
-            if (prompts > 16) return error.ProtocolError;
+            const count = try r.int(u32);
+            if (count > 16) return error.ProtocolError;
+            var questions: [16]Question = undefined;
+            for (questions[0..count]) |*q| {
+                q.text = try r.string();
+                q.echo = try r.boolean();
+            }
+            var answers: [16][]const u8 = undefined;
+            // Which go to the user, by their place in the round.
+            var ask: [16]usize = undefined;
+            var ask_n: usize = 0;
+            var code_buf: [totp.digits]u8 = undefined;
+            for (questions[0..count], 0..) |q, i| {
+                if (c.opts.prompter == null) {
+                    answers[i] = c.opts.password;
+                } else if (asksCode(q.text)) {
+                    if (!code_sent and c.opts.totp.len > 0) {
+                        const now = Io.Timestamp.now(c.io, .real).toMilliseconds();
+                        answers[i] = totp.code(c.opts.totp, @divFloor(now, 1000), &code_buf);
+                        code_sent = true;
+                    } else {
+                        ask[ask_n] = i;
+                        ask_n += 1;
+                    }
+                } else if (!password_sent and !q.echo and c.opts.password.len > 0 and asksPassword(q.text)) {
+                    answers[i] = c.opts.password;
+                    password_sent = true;
+                } else {
+                    ask[ask_n] = i;
+                    ask_n += 1;
+                }
+            }
+            var asked: ?[][]u8 = null;
+            defer if (asked) |list| {
+                for (list) |a| {
+                    std.crypto.secureZero(u8, a);
+                    c.gpa.free(a);
+                }
+                c.gpa.free(list);
+            };
+            if (ask_n > 0) {
+                var sub: [16]Question = undefined;
+                for (ask[0..ask_n], 0..) |i, k| sub[k] = questions[i];
+                const pr = c.opts.prompter.?;
+                c.setWaitingUser(true);
+                asked = pr.func(pr.ctx, c.gpa, .{ .name = name, .instruction = instruction, .questions = sub[0..ask_n] });
+                c.setWaitingUser(false);
+                const list = asked orelse return error.AuthCancelled;
+                if (list.len != ask_n) return error.AuthCancelled;
+                for (ask[0..ask_n], list) |i, a| answers[i] = a;
+            }
             var w = wire.Writer.init(c.gpa);
             defer {
                 std.crypto.secureZero(u8, w.list.items);
                 w.deinit();
             }
             try w.byte(msg.userauth_info_response);
-            try w.int(u32, prompts);
-            for (0..prompts) |_| try w.string(c.opts.password);
+            try w.int(u32, count);
+            for (answers[0..count]) |a| try w.string(a);
             try c.t.send(w.bytes());
         }
-        return false;
+        return .failure;
     }
 
     fn readLoop(c: *Conn) void {
@@ -785,3 +908,40 @@ pub const Conn = struct {
         forward.unlisten(c, bind, port);
     }
 };
+
+/// Whether a server's question asks for the password, in the languages
+/// servers commonly ask in.
+pub fn asksPassword(text: []const u8) bool {
+    const words = [_][]const u8{ "password", "passwd", "passwort", "mot de passe", "contrase\u{f1}a", "senha", "\u{43f}\u{430}\u{440}\u{43e}\u{43b}\u{44c}", "m\u{1ead}t kh\u{1ea9}u", "\u{5bc6}\u{7801}", "\u{5bc6}\u{78bc}", "\u{30d1}\u{30b9}\u{30ef}\u{30fc}\u{30c9}" };
+    for (words) |w| if (containsIgnoreCase(text, w)) return true;
+    return false;
+}
+
+/// Whether it asks for a one-time code (an authenticator's).
+pub fn asksCode(text: []const u8) bool {
+    if (asksPassword(text) and !containsIgnoreCase(text, "one-time") and !containsIgnoreCase(text, "otp")) return false;
+    const words = [_][]const u8{ "verification code", "code", "token", "otp", "one-time", "authenticator", "2fa", "two-factor", "m\u{e3} x\u{e1}c" };
+    for (words) |w| if (containsIgnoreCase(text, w)) return true;
+    return false;
+}
+
+fn containsIgnoreCase(hay: []const u8, needle: []const u8) bool {
+    if (needle.len > hay.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= hay.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(hay[i..][0..needle.len], needle)) return true;
+    }
+    return false;
+}
+
+test "what a server's question asks for" {
+    try std.testing.expect(asksPassword("Password: "));
+    try std.testing.expect(asksPassword("mctest@host's password: "));
+    try std.testing.expect(!asksPassword("Verification code: "));
+    try std.testing.expect(asksCode("Verification code: "));
+    try std.testing.expect(asksCode("Enter your OTP:"));
+    try std.testing.expect(asksCode("Duo two-factor login"));
+    try std.testing.expect(!asksCode("Password: "));
+    try std.testing.expect(asksCode("One-time password (OATH) for `mctest':"));
+    try std.testing.expect(!asksCode("What is your favourite colour?"));
+}

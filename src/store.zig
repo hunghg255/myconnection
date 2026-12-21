@@ -39,6 +39,11 @@ pub const Host = struct {
     pub fn secretAccount(h: Host, buf: []u8) []const u8 {
         return std.fmt.bufPrint(buf, "host-{d}", .{h.id}) catch "";
     }
+
+    /// Where its one-time codes' secret (base32) is kept, if it has one.
+    pub fn otpAccount(h: Host, buf: []u8) []const u8 {
+        return std.fmt.bufPrint(buf, "host-{d}-otp", .{h.id}) catch "";
+    }
 };
 
 /// The colors a host can be labelled with, as the file names them.
@@ -349,6 +354,7 @@ pub const Store = struct {
         for (s.hosts.items, 0..) |h, i| if (h.id == id) {
             var buf: [32]u8 = undefined;
             _ = myzig.secrets.delete(secret_service, h.secretAccount(&buf)) catch {};
+            _ = myzig.secrets.delete(secret_service, h.otpAccount(&buf)) catch {};
             s.freeHost(h);
             _ = s.hosts.orderedRemove(i);
             // Hosts that went through it now connect directly.

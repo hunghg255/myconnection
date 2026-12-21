@@ -8,6 +8,7 @@ const Store = store_mod.Store;
 const Host = store_mod.Host;
 const settings = @import("settings.zig");
 const keys = @import("keys.zig");
+const ssh = @import("ssh");
 
 pub const Result = union(enum) {
     none,
@@ -33,6 +34,10 @@ pub const HostForm = struct {
     user: ui.TextBuffer = .{},
     password: ui.TextBuffer = .{},
     save_password: bool = true,
+    /// SSH: a one-time codes' secret (base32), and whether one is saved.
+    otp: ui.TextBuffer = .{},
+    had_otp: bool = false,
+    drop_otp: bool = false,
     /// SSH: `store_mod.Auth`'s order.
     auth: usize = 0,
     key_path: ui.TextBuffer = .{},
@@ -56,6 +61,9 @@ pub const HostForm = struct {
         f.user.set("root");
         f.password.set("");
         f.save_password = true;
+        f.otp.set("");
+        f.had_otp = false;
+        f.drop_otp = false;
         f.auth = 0;
         f.key_path.set("");
         f.jump_host = 0;
@@ -84,6 +92,14 @@ pub const HostForm = struct {
         f.user.set(h.user);
         f.password.set("");
         f.save_password = true;
+        f.otp.set("");
+        f.drop_otp = false;
+        const otp = myzig.secrets.get(gpa, store_mod.secret_service, h.otpAccount(&buf)) catch null;
+        f.had_otp = otp != null;
+        if (otp) |o| {
+            std.crypto.secureZero(u8, o);
+            gpa.free(o);
+        }
         f.auth = @backingInt(h.auth);
         f.key_path.set(h.key_path);
         f.jump_host = h.jump_host;
@@ -173,6 +189,12 @@ pub const HostForm = struct {
             g_submitted = field(c, if (is_filer) "Token or password (optional)" else if (with_key) "Passphrase (if the key has one)" else "Password", &f.password, .{ .password = true, .placeholder = if (f.had_password) "Saved (leave empty to keep it)" else "" }).submitted;
             _ = ui.checkbox(c, if (with_key) "Save the passphrase in the system's credential store" else "Save the password in the system's credential store", &f.save_password);
         }
+        var otp_submitted = false;
+        if (f.protocol == 0) {
+            otp_submitted = field(c, "2FA secret (optional)", &f.otp, .{ .password = true, .placeholder = if (f.had_otp and !f.drop_otp) "Saved (leave empty to keep it)" else "Base32, as the server's 2FA setup shows it" }).submitted;
+            if (f.had_otp) _ = ui.checkbox(c, "Remove the saved 2FA secret", &f.drop_otp);
+            ui.text(c, "For servers that ask for a verification code (Google Authenticator and the like): the app makes the code and answers for you. Kept in the system's credential store.", .{ .size = 11, .color = th.muted, .wrap = true });
+        }
         const h = field(c, "Name (optional)", &f.name, .{ .placeholder = "My VPS" });
         ui.row(c, .{ .width = .fill, .gap = 8 });
         ui.column(c, .{ .grow = 1, .width = .fill });
@@ -194,7 +216,7 @@ pub const HostForm = struct {
         const connect = ui.button(c, "Save and Connect", .{ .size = 12, .variant = .primary }).clicked;
         ui.end(c);
 
-        const enter = key_submitted or a.submitted or b.submitted or e.submitted or g_submitted or h.submitted or i.submitted or j.submitted or k.submitted;
+        const enter = otp_submitted or key_submitted or a.submitted or b.submitted or e.submitted or g_submitted or h.submitted or i.submitted or j.submitted or k.submitted;
         if (!save and !connect and !enter) return .none;
         return f.commit(gpa, store, connect or enter);
     }
@@ -282,6 +304,11 @@ pub const HostForm = struct {
             f.problem = "The port is a number from 1 to 65535.";
             return .none;
         }
+        const otp_text = std.mem.trim(u8, f.otp.text(), " ");
+        if (f.protocol == 0 and otp_text.len > 0 and !ssh.totp.validSecret(otp_text)) {
+            f.problem = "That 2FA secret isn't base32 (letters A to Z and digits 2 to 7, at least 16 of them). Copy it from the server's 2FA setup, not a code.";
+            return .none;
+        }
         var h: Host = .{
             .id = f.editing,
             .name = std.mem.trim(u8, f.name.text(), " "),
@@ -319,6 +346,18 @@ pub const HostForm = struct {
                 return .none;
             };
         }
+        var obuf: [40]u8 = undefined;
+        const otp_account = h.otpAccount(&obuf);
+        if (h.protocol != .ssh or f.drop_otp) {
+            _ = myzig.secrets.delete(store_mod.secret_service, otp_account) catch {};
+        } else if (otp_text.len > 0) {
+            myzig.secrets.set(store.gpa, store_mod.secret_service, otp_account, otp_text) catch {
+                f.problem = "The host is saved, but the system's credential store refused the 2FA secret.";
+                return .none;
+            };
+        }
+        std.crypto.secureZero(u8, &f.otp.buf);
+        f.otp.set("");
         f.password.set("");
         std.crypto.secureZero(u8, &f.password.buf);
         f.dialog.close();

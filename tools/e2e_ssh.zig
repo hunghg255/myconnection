@@ -74,6 +74,7 @@ pub fn main(init: std.process.Init) !void {
     const x: Ctx = .{ .gpa = gpa, .io = io, .host = args[1], .password = args[2] };
     if (args.len > 3 and std.mem.eql(u8, args[3], "stall")) return stall(x);
     if (args.len > 3 and std.mem.eql(u8, args[3], "jump")) return jumpHost(x);
+    if (args.len > 3 and std.mem.eql(u8, args[3], "otp")) return twoFactor(x);
     if (args.len > 3 and std.mem.eql(u8, args[3], "denied")) return deniedTrees(x);
     if (args.len > 4 and std.mem.eql(u8, args[3], "seaweed")) {
         const port = try std.fmt.parseInt(u16, args[4], 10);
@@ -134,6 +135,7 @@ pub fn main(init: std.process.Init) !void {
     try idleClose(x);
     try forwarding(x);
     try jumpHost(x);
+    try twoFactor(x);
     try stalledHandshake(x);
     try fileProtocols(x);
     say("ALL PASSED", .{});
@@ -877,5 +879,93 @@ fn seaweedChecks(x: Ctx, port: u16, key: []const u8) !void {
     } else |err| {
         if (err != error.NotSeaweedFiler and err != error.ConnectionRefused) return err;
         say("ok   seaweed: the master's port isn't a filer ({s})", .{@errorName(err)});
+    }
+}
+
+const otp_secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+
+/// What the prompter was asked, and how it answers.
+const Asked = struct {
+    io: std.Io,
+    count: usize = 0,
+    last: [128]u8 = undefined,
+    last_len: usize = 0,
+    /// Answers with the code, or gives up.
+    give_up: bool = false,
+
+    fn ask(ctx: ?*anyopaque, gpa: std.mem.Allocator, ch: ssh.Challenge) ?[][]u8 {
+        const a: *Asked = @ptrCast(@alignCast(ctx.?));
+        a.count += 1;
+        const q = if (ch.questions.len > 0) ch.questions[0].text else "";
+        a.last_len = @min(q.len, a.last.len);
+        @memcpy(a.last[0..a.last_len], q[0..a.last_len]);
+        if (a.give_up) return null;
+        const out = gpa.alloc([]u8, ch.questions.len) catch return null;
+        var key_buf: [64]u8 = undefined;
+        const key = ssh.totp.decodeSecret(otp_secret, &key_buf) catch return null;
+        const now = std.Io.Timestamp.now(a.io, .real).toMilliseconds();
+        var code_buf: [ssh.totp.digits]u8 = undefined;
+        const code = ssh.totp.code(key, @divFloor(now, 1000), &code_buf);
+        for (out) |*o| o.* = gpa.dupe(u8, code) catch return null;
+        return out;
+    }
+};
+
+/// Two-factor logins through PAM's google-authenticator: port 2341 asks
+/// otpuser for the password, then a code (keyboard-interactive alone);
+/// port 2342 takes otpkey's key, then asks for a code.
+fn twoFactor(x: Ctx) !void {
+    var key_buf: [64]u8 = undefined;
+    const secret = try ssh.totp.decodeSecret(otp_secret, &key_buf);
+
+    // The password and the code both answered without the user.
+    var none: Asked = .{ .io = x.io };
+    {
+        const conn = Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2341, .user = "otpuser", .password = x.password, .totp = secret, .prompter = .{ .ctx = &none, .func = Asked.ask }, .verifier = .{ .func = accept } }) catch |err| {
+            say("FAIL password + saved code: {s}", .{@errorName(err)});
+            return err;
+        };
+        defer conn.destroy();
+        try expectEcho(x, conn);
+        if (none.count != 0) return error.AskedNeedlessly;
+        say("ok   password and a code from the saved secret", .{});
+    }
+    // No secret saved: the code is the user's to give.
+    var user: Asked = .{ .io = x.io };
+    {
+        const conn = try Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2341, .user = "otpuser", .password = x.password, .prompter = .{ .ctx = &user, .func = Asked.ask }, .verifier = .{ .func = accept } });
+        defer conn.destroy();
+        try expectEcho(x, conn);
+        if (user.count != 1) return error.NotAsked;
+        say("ok   password, then the user's code (asked: \"{s}\")", .{user.last[0..user.last_len]});
+    }
+    // The user gives up.
+    var quit: Asked = .{ .io = x.io, .give_up = true };
+    if (Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2341, .user = "otpuser", .password = x.password, .prompter = .{ .ctx = &quit, .func = Asked.ask }, .verifier = .{ .func = accept } })) |c| {
+        c.destroy();
+        return error.LoggedInWithoutCode;
+    } else |err| {
+        if (err != error.AuthCancelled) return err;
+        say("ok   the user closing the question: {s}", .{@errorName(err)});
+    }
+    // A key, then a code: a partial success, then keyboard-interactive.
+    var key = try loadKey(x, "k_ed", "");
+    defer key.wipe();
+    {
+        const conn = Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2342, .user = "otpkey", .password = "", .keys = &.{key.identity()}, .totp = secret, .prompter = .{ .ctx = &none, .func = Asked.ask }, .verifier = .{ .func = accept } }) catch |err| {
+            say("FAIL key + code: {s}", .{@errorName(err)});
+            return err;
+        };
+        defer conn.destroy();
+        try expectEcho(x, conn);
+        if (none.count != 0) return error.AskedNeedlessly;
+        say("ok   a key, then a code from the saved secret", .{});
+    }
+    if (Conn.connect(x.gpa, x.io, .{ .host = x.host, .port = 2342, .user = "otpkey", .password = "", .keys = &.{key.identity()}, .verifier = .{ .func = accept } })) |c| {
+        c.destroy();
+        return error.LoggedInWithoutCode;
+    } else |err| {
+        if (err != error.MoreAuthNeeded) return err;
+        say("ok   a key alone where a code is wanted too: {s}", .{@errorName(err)});
     }
 }
