@@ -20,6 +20,13 @@ fn accentColor(a: Accent) ui.Color {
     });
 }
 
+/// A host's label color, by the name the store keeps; null for none.
+pub fn labelColor(name: []const u8) ?ui.Color {
+    const colors = [_]u24{ 0xef4444, 0xf97316, 0xeab308, 0x22c55e, 0x14b8a6, 0x3b82f6, 0x8b5cf6, 0x8e8e93 };
+    for (store_mod.label_colors, colors) |n, x| if (std.mem.eql(u8, n, name)) return .hex(x);
+    return null;
+}
+
 /// Makes the chosen look the frame's. First in the view. `App.setAppearance`
 /// does the title bar and the system's side of it.
 pub fn applyTheme(store: *const Store, c: *ui.Context) void {

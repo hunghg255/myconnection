@@ -19,6 +19,10 @@ pub const Host = struct {
     /// Where the files tab starts; the login's directory when empty.
     start_dir: []const u8 = "",
     last_used_ms: i64 = 0,
+    /// A label color, by name (`label_colors`); none when empty.
+    color: []const u8 = "",
+    /// Words to find it by, separated by commas.
+    tags: []const u8 = "",
 
     pub fn label(h: Host) []const u8 {
         return if (h.name.len > 0) h.name else h.host;
@@ -27,6 +31,15 @@ pub const Host = struct {
     pub fn secretAccount(h: Host, buf: []u8) []const u8 {
         return std.fmt.bufPrint(buf, "host-{d}", .{h.id}) catch "";
     }
+};
+
+/// The colors a host can be labelled with, as the file names them.
+pub const label_colors = [_][]const u8{ "red", "orange", "yellow", "green", "teal", "blue", "purple", "gray" };
+
+/// A command kept to type into a terminal with a click.
+pub const Snippet = struct {
+    name: []const u8 = "",
+    command: []const u8 = "",
 };
 
 /// A host key the user accepted, trust on first use, as ~/.ssh/known_hosts.
@@ -79,6 +92,7 @@ const File = struct {
     hosts: []const Host = &.{},
     known_hosts: []const KnownHost = &.{},
     settings: FilePrefs = .{},
+    snippets: []const Snippet = &.{},
 };
 
 fn prefsFromFile(f: FilePrefs) Prefs {
@@ -113,6 +127,7 @@ pub const Store = struct {
     /// Each host's strings are its own, allocated with `gpa`.
     hosts: std.ArrayList(Host) = .empty,
     known: std.ArrayList(KnownHost) = .empty,
+    snippets: std.ArrayList(Snippet) = .empty,
     next_id: u64 = 1,
     prefs: Prefs = .{},
 
@@ -125,6 +140,13 @@ pub const Store = struct {
         s.hosts.deinit(s.gpa);
         for (s.known.items) |k| s.freeKnown(k);
         s.known.deinit(s.gpa);
+        for (s.snippets.items) |x| s.freeSnippet(x);
+        s.snippets.deinit(s.gpa);
+    }
+
+    fn freeSnippet(s: *Store, x: Snippet) void {
+        s.gpa.free(x.name);
+        s.gpa.free(x.command);
     }
 
     fn freeHost(s: *Store, h: Host) void {
@@ -133,6 +155,8 @@ pub const Store = struct {
         s.gpa.free(h.host);
         s.gpa.free(h.user);
         s.gpa.free(h.start_dir);
+        s.gpa.free(h.color);
+        s.gpa.free(h.tags);
     }
 
     fn freeKnown(s: *Store, k: KnownHost) void {
@@ -148,6 +172,8 @@ pub const Store = struct {
         o.host = try s.gpa.dupe(u8, h.host);
         o.user = try s.gpa.dupe(u8, h.user);
         o.start_dir = try s.gpa.dupe(u8, h.start_dir);
+        o.color = try s.gpa.dupe(u8, h.color);
+        o.tags = try s.gpa.dupe(u8, h.tags);
         return o;
     }
 
@@ -175,11 +201,12 @@ pub const Store = struct {
             s.next_id = @max(s.next_id, h.id + 1);
         }
         for (f.known_hosts) |k| try s.remember(k.address, k.algorithm, k.fingerprint);
+        for (f.snippets) |x| try s.addSnippet(x);
         s.prefs = prefsFromFile(f.settings);
     }
 
     pub fn toJson(s: *Store, gpa: std.mem.Allocator) ![]u8 {
-        return std.json.Stringify.valueAlloc(gpa, File{ .hosts = s.hosts.items, .known_hosts = s.known.items, .settings = prefsToFile(s.prefs) }, .{ .whitespace = .indent_2 });
+        return std.json.Stringify.valueAlloc(gpa, File{ .hosts = s.hosts.items, .known_hosts = s.known.items, .settings = prefsToFile(s.prefs), .snippets = s.snippets.items }, .{ .whitespace = .indent_2 });
     }
 
     /// Writes the file: to a temporary one first, so a crash can't leave half.
@@ -232,6 +259,28 @@ pub const Store = struct {
             s.save();
             return;
         };
+    }
+
+    /// Whether a host with this address, port and user is saved already.
+    pub fn hasHost(s: *const Store, host: []const u8, port: u16, user: []const u8) bool {
+        for (s.hosts.items) |h| {
+            if (h.port == port and std.ascii.eqlIgnoreCase(h.host, host) and std.mem.eql(u8, h.user, user)) return true;
+        }
+        return false;
+    }
+
+    /// Keeps a copy of `x`, after the others. Not saved: `save` does.
+    pub fn addSnippet(s: *Store, x: Snippet) !void {
+        const name = try s.gpa.dupe(u8, x.name);
+        errdefer s.gpa.free(name);
+        const command = try s.gpa.dupe(u8, x.command);
+        errdefer s.gpa.free(command);
+        try s.snippets.append(s.gpa, .{ .name = name, .command = command });
+    }
+
+    pub fn removeSnippet(s: *Store, i: usize) void {
+        if (i >= s.snippets.items.len) return;
+        s.freeSnippet(s.snippets.orderedRemove(i));
     }
 
     pub fn trust(s: *const Store, address: []const u8, algorithm: []const u8, fingerprint: []const u8) Trust {
@@ -370,4 +419,24 @@ test "editing a host keeps its id, and frees what it replaces" {
     try std.testing.expectEqual(id, again);
     try std.testing.expectEqual(1, s.hosts.items.len);
     try std.testing.expectEqualStrings("b", s.find(id).?.name);
+}
+
+test "colors, tags and snippets survive a round trip" {
+    const gpa = std.testing.allocator;
+    var a: Store = .init(gpa, std.testing.io, null);
+    defer a.deinit();
+    const id = try a.put(.{ .host = "h", .user = "root", .color = "green", .tags = "web, eu" });
+    try a.addSnippet(.{ .name = "Disk", .command = "df -h" });
+    const json = try a.toJson(gpa);
+    defer gpa.free(json);
+    var b: Store = .init(gpa, std.testing.io, null);
+    defer b.deinit();
+    try b.loadFrom(json);
+    try std.testing.expectEqualStrings("green", b.find(id).?.color);
+    try std.testing.expectEqualStrings("web, eu", b.find(id).?.tags);
+    try std.testing.expectEqualStrings("df -h", b.snippets.items[0].command);
+    try std.testing.expect(b.hasHost("H", 22, "root"));
+    try std.testing.expect(!b.hasHost("h", 22, "admin"));
+    b.removeSnippet(0);
+    try std.testing.expectEqual(0, b.snippets.items.len);
 }

@@ -14,11 +14,12 @@ const link_mod = @import("link.zig");
 const Link = link_mod.Link;
 const TermTab = @import("term_tab.zig").TermTab;
 const FilesTab = @import("files_tab.zig").FilesTab;
+const MonitorTab = @import("monitor_tab.zig").MonitorTab;
 const wake = @import("wake.zig");
 const Io = std.Io;
 
 pub const Phase = enum { connecting, ready, failed };
-pub const Mode = enum { terminal, files };
+pub const Mode = enum { terminal, files, monitor };
 
 /// A host key waiting for the user's word.
 pub const KeyPrompt = struct {
@@ -79,6 +80,7 @@ pub const Session = struct {
 
     term: ?*TermTab = null,
     files_tab: ?*FilesTab = null,
+    monitor: ?*MonitorTab = null,
 
     pub fn create(gpa: std.mem.Allocator, io: Io, id: u64, h: Host, password: []const u8) !*Session {
         const s = try gpa.create(Session);
@@ -141,6 +143,7 @@ pub const Session = struct {
         if (s.term) |t| t.destroy();
         if (s.shell) |ch| ch.close();
         if (s.files_tab) |f| f.destroy();
+        if (s.monitor) |m| m.destroy();
         if (s.conn) |c| c.destroy();
         std.crypto.secureZero(u8, s.password);
         s.gpa.free(s.password);
@@ -165,6 +168,8 @@ pub const Session = struct {
         s.shell = null;
         if (s.files_tab) |f| f.destroy();
         s.files_tab = null;
+        if (s.monitor) |m| m.destroy();
+        s.monitor = null;
         if (s.conn) |c| c.destroy();
         s.conn = null;
         if (password) |pw| {
@@ -301,6 +306,7 @@ pub const Session = struct {
             const ch = s.shell.?;
             s.term = try TermTab.create(s.gpa, s.io, ch, s.conn.?.banner.items);
             s.shell = null;
+            s.monitor = try MonitorTab.create(s.gpa, s.io, s.conn.?);
         }
         s.files_tab = try FilesTab.create(s.gpa, s.io, link, s.start_dir);
         s.phase = .ready;

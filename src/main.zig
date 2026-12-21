@@ -22,7 +22,11 @@ pub fn main(init: std.process.Init) !void {
     const store_path = if (data_dir) |d| try std.fs.path.join(gpa, &.{ d, "hosts.json" }) else null;
     defer if (store_path) |p| gpa.free(p);
 
-    var state: App = .{ .gpa = gpa, .io = init.io, .store = .init(gpa, init.io, store_path), .platform = app };
+    const home = init.environ_map.get("HOME") orelse init.environ_map.get("USERPROFILE");
+    const ssh_config = if (home) |h| try std.fs.path.join(gpa, &.{ h, ".ssh", "config" }) else null;
+    defer if (ssh_config) |p| gpa.free(p);
+
+    var state: App = .{ .gpa = gpa, .io = init.io, .store = .init(gpa, init.io, store_path), .platform = app, .ssh_config_path = ssh_config };
     defer state.deinit();
     state.store.load();
     app.setAppearance(state.store.prefs.appearance);
@@ -47,4 +51,6 @@ test {
     _ = @import("format.zig");
     _ = @import("browser.zig");
     _ = @import("settings.zig");
+    _ = @import("monitor.zig");
+    _ = @import("sshconfig.zig");
 }

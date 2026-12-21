@@ -11,6 +11,9 @@ const Session = session_mod.Session;
 const form = @import("host_form.zig");
 const wake = @import("wake.zig");
 const settings = @import("settings.zig");
+const commands = @import("commands.zig");
+const snippets_mod = @import("snippets.zig");
+const sshconfig = @import("sshconfig.zig");
 
 pub const App = struct {
     gpa: std.mem.Allocator,
@@ -37,6 +40,10 @@ pub const App = struct {
     /// The session whose host key the dialog asks about.
     key_session: u64 = 0,
     toasts: ui.Toasts = .{},
+    palette: ui.CommandState = .{},
+    snippets: snippets_mod.SnippetsView = .{},
+    /// `~/.ssh/config`, for Import; null when there's no home.
+    ssh_config_path: ?[]const u8 = null,
 
     pub fn deinit(a: *App) void {
         var stuck = false;
@@ -72,6 +79,12 @@ pub const App = struct {
             return;
         }
         a.openHost(h);
+    }
+
+    /// The tab on show, if any.
+    pub fn activeSession(a: *App) ?*Session {
+        if (a.sessions.items.len == 0) return null;
+        return a.sessions.items[@min(a.active, a.sessions.items.len - 1)];
     }
 
     fn show(a: *App, i: usize) void {
@@ -148,6 +161,10 @@ pub const App = struct {
 
         if (c.shortcut(.{ .key = 'w', .ctrl = true, .shift = true }) and a.sessions.items.len > 0) a.closeTab(@min(a.active, a.sessions.items.len - 1));
         if (c.shortcut(.{ .key = ',', .ctrl = true })) a.settings.show();
+        if (c.shortcut(.{ .key = 'p', .ctrl = true, .shift = true })) a.palette.toggle();
+        for (0..9) |i| {
+            if (c.shortcut(.{ .key = @intCast('1' + i), .ctrl = true }) and i < a.sessions.items.len) a.show(i);
+        }
 
         ui.row(c, .{ .width = .fill, .height = .fill, .align_items = .stretch });
         a.sidebar(c);
@@ -177,13 +194,69 @@ pub const App = struct {
         }
         a.hostKeyDialog(c);
         a.settings.view(c, &a.store, a.platform);
+        a.snippets.view(c, &a.store);
+        if (commands.view(a, c)) |act| a.run(act);
         _ = ui.toasts(c, &a.toasts);
     }
 
     fn matches(h: Host, q: []const u8) bool {
         if (q.len == 0) return true;
         return std.ascii.findIgnoreCase(h.name, q) != null or std.ascii.findIgnoreCase(h.host, q) != null or
-            std.ascii.findIgnoreCase(h.user, q) != null or std.ascii.findIgnoreCase(h.group, q) != null;
+            std.ascii.findIgnoreCase(h.user, q) != null or std.ascii.findIgnoreCase(h.group, q) != null or
+            std.ascii.findIgnoreCase(h.tags, q) != null;
+    }
+
+    /// Does what the command palette chose.
+    fn run(a: *App, act: commands.Action) void {
+        switch (act) {
+            .new_host => a.form.startNew(),
+            .settings => a.settings.show(),
+            .import_ssh_config => a.importSshConfig(),
+            .snippets => a.snippets.show(),
+            .close_tab => if (a.sessions.items.len > 0) a.closeTab(@min(a.active, a.sessions.items.len - 1)),
+            .reconnect => if (a.activeSession()) |s| s.reconnect(null),
+            .mode => |m| if (a.activeSession()) |s| {
+                s.mode = m;
+                s.want_focus = true;
+            },
+            .connect => |id| if (a.store.find(id)) |h| a.clickHost(h.*),
+            .new_session => |id| if (a.store.find(id)) |h| a.openHost(h.*),
+            .tab => |i| if (i < a.sessions.items.len) a.show(i),
+            .snippet => |i| a.typeSnippet(i),
+        }
+    }
+
+    /// Types snippet `i` and Enter into the tab's terminal, and shows it.
+    fn typeSnippet(a: *App, i: usize) void {
+        if (i >= a.store.snippets.items.len) return;
+        const s = a.activeSession() orelse return;
+        const t = s.term orelse return;
+        s.mode = .terminal;
+        s.want_focus = true;
+        t.send(a.store.snippets.items[i].command);
+        t.send("\r");
+    }
+
+    /// Adds the hosts of `~/.ssh/config` that aren't saved yet, to the group
+    /// "SSH config". Their passwords are asked at the first connection.
+    fn importSshConfig(a: *App) void {
+        const path = a.ssh_config_path orelse {
+            _ = a.toasts.add(.{ .title = "No SSH config", .description = "There's no home folder to look in.", .kind = .@"error" });
+            return;
+        };
+        var arena: std.heap.ArenaAllocator = .init(a.gpa);
+        defer arena.deinit();
+        const al = arena.allocator();
+        const got = sshconfig.importFile(al, a.io, path, &a.store) catch {
+            _ = a.toasts.add(.{ .title = "No SSH config", .description = std.fmt.allocPrint(al, "Couldn't read {s}.", .{path}) catch path, .kind = .@"error" });
+            return;
+        };
+        const added = got.added;
+        if (added == 0) {
+            _ = a.toasts.add(.{ .title = "Nothing new to import", .description = std.fmt.allocPrint(al, "{d} hosts in {s}, all saved already.", .{ got.found, path }) catch "" });
+        } else {
+            _ = a.toasts.add(.{ .title = std.fmt.allocPrint(al, "Imported {d} hosts", .{added}) catch "Imported", .description = "They're in the group \"SSH config\". Each asks for its password the first time.", .kind = .success });
+        }
     }
 
     fn groupsOf(a: *App, al: std.mem.Allocator) []const []const u8 {
@@ -216,6 +289,9 @@ pub const App = struct {
         ui.spacer(c);
         const add = ui.button(c, "New Host", .{ .icon = "plus", .size = 11, .variant = .primary });
         if (add.clicked) a.form.startNew();
+        const cmd = ui.button(c, "", .{ .icon = "command", .size = 12, .variant = .ghost });
+        ui.tooltip(c, cmd, "Commands (Ctrl+Shift+P)");
+        if (cmd.clicked) a.palette.show();
         const gear = ui.button(c, "", .{ .icon = "circle.lefthalf.filled", .size = 12, .variant = .ghost });
         ui.tooltip(c, gear, "Settings (Ctrl+,)");
         if (gear.clicked) a.settings.show();
@@ -262,6 +338,8 @@ pub const App = struct {
             .radius = 6,
             .background = if (is_active) th.accent.alpha(0.14) else null,
         }, th.surface_hover);
+        const label = settings.labelColor(h.color);
+        _ = c.leaf(.{ .width = .{ .px = 3 }, .height = .{ .px = 26 }, .radius = 2, .background = label }, .none, null);
         ui.icon(c, switch (h.protocol) {
             .ssh => "terminal",
             .ftp => "globe",
@@ -271,6 +349,22 @@ pub const App = struct {
         ui.text(c, h.label(), .{ .size = 13, .weight = .medium });
         const where = if (h.user.len > 0) c.print("{s}@{s}:{d}", .{ h.user, h.host, h.port }) else c.print("{s}:{d}", .{ h.host, h.port });
         ui.text(c, where, .{ .size = 11, .color = th.muted });
+        if (h.tags.len > 0) {
+            ui.row(c, .{ .gap = 4, .padding = .{ .top = 2 }, .clip = true });
+            var it = std.mem.tokenizeAny(u8, h.tags, ",");
+            var n: usize = 0;
+            while (it.next()) |raw| : (n += 1) {
+                const tag = std.mem.trim(u8, raw, " ");
+                if (tag.len == 0) continue;
+                if (n == 3) {
+                    ui.text(c, "…", .{ .size = 10, .color = th.muted });
+                    break;
+                }
+                ui.keyed(c, n);
+                ui.badge(c, tag, label orelse th.muted);
+            }
+            ui.end(c);
+        }
         ui.end(c);
         const edit = ui.button(c, "", .{ .icon = "pencil", .size = 10, .variant = .ghost });
         ui.tooltip(c, edit, "Edit");
@@ -307,7 +401,16 @@ pub const App = struct {
         ui.icon(c, "terminal", .{ .size = 40, .color = th.muted });
         ui.text(c, "myconnection", .{ .size = 22, .weight = .semibold });
         ui.text(c, if (a.store.hosts.items.len > 0) "Click a host on the left to connect." else "Add your first server to get started.", .{ .size = 13, .color = th.muted });
-        if (a.store.hosts.items.len == 0 and ui.button(c, "New Host", .{ .icon = "plus", .variant = .primary }).clicked) a.form.startNew();
+        if (a.store.hosts.items.len == 0) {
+            ui.row(c, .{ .gap = 8 });
+            if (ui.button(c, "New Host", .{ .icon = "plus", .variant = .primary }).clicked) a.form.startNew();
+            if (ui.button(c, "Import from SSH Config", .{ .icon = "doc.text" }).clicked) a.importSshConfig();
+            ui.end(c);
+        }
+        ui.row(c, .{ .gap = 6, .align_items = .center, .padding = .{ .top = 6 } });
+        ui.kbd(c, "Ctrl+Shift+P");
+        ui.text(c, "for every command", .{ .size = 12, .color = th.muted });
+        ui.end(c);
     }
 
     fn tabStrip(a: *App, c: *ui.Context) void {
@@ -325,6 +428,9 @@ pub const App = struct {
                 .ready => if (s.ended()) th.muted else th.success,
             };
             _ = c.leaf(.{ .width = .{ .px = 7 }, .height = .{ .px = 7 }, .radius = 4, .background = color }, .none, null);
+            if (a.store.find(s.host_id)) |h| if (settings.labelColor(h.color)) |lc| {
+                _ = c.leaf(.{ .width = .{ .px = 3 }, .height = .{ .px = 14 }, .radius = 2, .background = lc }, .none, null);
+            };
             ui.text(c, s.tabTitle(), .{ .size = 12, .weight = if (is_active) .medium else .regular, .color = if (is_active) th.text else th.muted });
             if (ui.button(c, "", .{ .icon = "xmark", .size = 9, .variant = .ghost }).clicked) close = i;
             ui.end(c);
@@ -347,11 +453,14 @@ pub const App = struct {
                 if (s.protocol == .ssh) {
                     ui.row(c, .{ .width = .fill, .padding = .xy(8, 5), .gap = 8, .align_items = .center });
                     var mode: usize = @backingInt(s.mode);
-                    if (ui.segmented(c, &.{ "Terminal", "Files" }, &mode)) {
+                    if (ui.segmented(c, &.{ "Terminal", "Files", "Monitor" }, &mode)) {
                         s.mode = @fromBackingInt(@intCast(mode));
                         s.want_focus = true;
                     }
                     ui.spacer(c);
+                    if (s.mode == .terminal) {
+                        if (a.snippets.button(c, &a.store, !s.ended())) |i| a.typeSnippet(i);
+                    }
                     if (s.ended()) {
                         ui.text(c, "Disconnected", .{ .size = 12, .color = th.muted });
                         if (ui.button(c, "Reconnect", .{ .size = 11, .variant = .primary, .icon = "arrow.clockwise" }).clicked) s.reconnect(null);
@@ -373,6 +482,7 @@ pub const App = struct {
                         t.view(c);
                     },
                     .files => if (s.files_tab) |f| f.view(c),
+                    .monitor => if (s.monitor) |m| m.view(c),
                 }
                 ui.end(c);
             },
@@ -380,7 +490,8 @@ pub const App = struct {
     }
 
     fn anyDialogOpen(a: *const App) bool {
-        return a.form.dialog.open or a.prompt.dialog.open or a.delete_alert.open or a.key_alert.open;
+        return a.form.dialog.open or a.prompt.dialog.open or a.delete_alert.open or a.key_alert.open or
+            a.palette.overlay.open or a.snippets.dialog.open or a.snippets.list.open or a.settings.dialog.open;
     }
 
     fn failedView(a: *App, c: *ui.Context, s: *Session) void {

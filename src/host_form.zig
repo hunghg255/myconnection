@@ -6,6 +6,7 @@ const ui = myzig.ui;
 const store_mod = @import("store.zig");
 const Store = store_mod.Store;
 const Host = store_mod.Host;
+const settings = @import("settings.zig");
 
 pub const Result = union(enum) {
     none,
@@ -31,6 +32,9 @@ pub const HostForm = struct {
     password: ui.TextBuffer = .{},
     save_password: bool = true,
     start_dir: ui.TextBuffer = .{},
+    tags: ui.TextBuffer = .{},
+    /// An index into `store_mod.label_colors`; null for none.
+    color: ?usize = null,
     problem: []const u8 = "",
 
     pub fn startNew(f: *HostForm) void {
@@ -45,6 +49,8 @@ pub const HostForm = struct {
         f.password.set("");
         f.save_password = true;
         f.start_dir.set("");
+        f.tags.set("");
+        f.color = null;
         f.problem = "";
         f.dialog.show();
     }
@@ -68,6 +74,11 @@ pub const HostForm = struct {
         f.password.set("");
         f.save_password = true;
         f.start_dir.set(h.start_dir);
+        f.tags.set(h.tags);
+        f.color = null;
+        for (store_mod.label_colors, 0..) |n, k| if (std.mem.eql(u8, n, h.color)) {
+            f.color = k;
+        };
         f.problem = "";
         f.dialog.show();
     }
@@ -88,6 +99,8 @@ pub const HostForm = struct {
         const d = ui.dialog(c, &f.dialog, .{ .width = .{ .px = 440 } }) orelse return .none;
         defer d.end();
         ui.text(c, if (f.editing != 0) "Edit Host" else "New Host", .{ .size = 16, .weight = .semibold });
+        // The fields scroll in a short window; the buttons stay in view.
+        ui.scroll(c, .{ .width = .fill, .max_height = @max(140, c.size.h - 170), .gap = 12, .padding = .{ .right = 10 } });
 
         const before = f.protocol;
         if (ui.segmented(c, &protocol_labels, &f.protocol) and before != f.protocol) {
@@ -131,6 +144,9 @@ pub const HostForm = struct {
         const j = field(c, "Start folder (optional)", &f.start_dir, .{ .placeholder = if (is_filer) "/buckets" else "/var/www" });
         ui.end(c);
         ui.end(c);
+        const k = field(c, "Tags (optional)", &f.tags, .{ .placeholder = "web, eu, docker" });
+        colorRow(c, &f.color);
+        ui.end(c);
 
         if (f.problem.len > 0) ui.text(c, f.problem, .{ .size = 12, .color = th.danger, .wrap = true });
 
@@ -140,9 +156,31 @@ pub const HostForm = struct {
         const connect = ui.button(c, "Save and Connect", .{ .size = 12, .variant = .primary }).clicked;
         ui.end(c);
 
-        const enter = a.submitted or b.submitted or e.submitted or g.submitted or h.submitted or i.submitted or j.submitted;
+        const enter = a.submitted or b.submitted or e.submitted or g.submitted or h.submitted or i.submitted or j.submitted or k.submitted;
         if (!save and !connect and !enter) return .none;
         return f.commit(gpa, store, connect or enter);
+    }
+
+    /// The label colors as swatches, and one for none.
+    fn colorRow(c: *ui.Context, chosen: *?usize) void {
+        const th = c.theme;
+        ui.column(c, .{ .width = .fill, .gap = 3 });
+        defer ui.end(c);
+        ui.text(c, "Label color", .{ .size = 11, .color = th.muted });
+        ui.row(c, .{ .gap = 6, .align_items = .center });
+        defer ui.end(c);
+        var k: usize = 0;
+        while (k <= store_mod.label_colors.len) : (k += 1) {
+            const which: ?usize = if (k == 0) null else k - 1;
+            const on = chosen.* == which;
+            ui.keyed(c, k);
+            const color = if (which) |x| settings.labelColor(store_mod.label_colors[x]).? else th.track;
+            const it = ui.pressable(c, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .radius = 10, .align_items = .center, .justify = .center, .background = color, .border = if (on) th.text else th.border }, null);
+            if (on) ui.icon(c, "checkmark", .{ .size = 10, .color = if (which == null) th.text else .hex(0xffffff) }) else if (which == null) ui.icon(c, "xmark", .{ .size = 9, .color = th.muted });
+            ui.end(c);
+            ui.tooltip(c, it, if (which) |x| store_mod.label_colors[x] else "none");
+            if (it.clicked) chosen.* = which;
+        }
     }
 
     fn commit(f: *HostForm, gpa: std.mem.Allocator, store: *Store, connect: bool) Result {
@@ -173,6 +211,8 @@ pub const HostForm = struct {
             .user = user,
             .protocol = @fromBackingInt(@intCast(f.protocol)),
             .start_dir = std.mem.trim(u8, f.start_dir.text(), " "),
+            .tags = std.mem.trim(u8, f.tags.text(), " ,"),
+            .color = if (f.color) |x| store_mod.label_colors[x] else "",
         };
         if (store.find(f.editing)) |old| h.last_used_ms = old.last_used_ms;
         const id = store.put(h) catch {

@@ -136,6 +136,11 @@ pub const TermTab = struct {
         }
     }
 
+    /// Types `bytes` into the shell, as if from the keyboard. Main thread.
+    pub fn send(self: *TermTab, bytes: []const u8) void {
+        self.term.send(bytes);
+    }
+
     /// What the shell titled itself, if that changed. In `gpa`.
     pub fn takeTitle(self: *TermTab) ?[]u8 {
         const t = self.term;

@@ -12,6 +12,15 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
 - **File:** hai cột máy tính / server, truyền qua **SFTP**, **SCP** hoặc **FTP**,
   cả file lẫn thư mục, có hàng đợi, tiến độ, tốc độ và nút huỷ. Kéo file từ
   Explorer thả vào cửa sổ để upload.
+- **Monitor:** CPU, RAM, swap, ổ `/`, mạng, load và uptime của server ngay cạnh
+  shell, kèm biểu đồ 2 phút gần nhất. Đọc `/proc` qua một kênh SSH exec, chỉ
+  chạy khi mở tab Monitor (server Linux).
+- **Command palette** (`Ctrl+Shift+P`): gõ vài chữ để kết nối host, chuyển tab,
+  chạy snippet, mở Settings…
+- **Snippets:** lưu các lệnh hay gõ, chạy bằng một cú bấm từ nút **Snippets**
+  trên thanh terminal hoặc từ palette.
+- **Sắp xếp host:** nhóm, tag và màu nhãn; ô tìm kiếm tìm cả theo tag. Nhập host
+  từ `~/.ssh/config` (HostName, User, Port; bỏ qua pattern và `Match`).
 - **SeaweedFS:** duyệt và truyền file với filer của SeaweedFS qua HTTP API của
   nó (cổng 8888), như một host thường: liệt kê, upload, download, đổi tên, xoá
   cả thư mục.
@@ -46,7 +55,15 @@ lần đó cần có mạng.
    `jwt.filer_signing` thì dán JWT vào ô password và để trống user. Nếu filer
    nằm sau reverse proxy có Basic auth thì nhập user và password của proxy.
    Host SeaweedFS mở thẳng tab **Files**, không có terminal.
-6. Nút hình tròn nửa đen nửa trắng cạnh **New Host** (hoặc `Ctrl+,`) mở **Settings**:
+6. Tab **Monitor** (host SSH) hiện tài nguyên của server. Cần server Linux có
+   `/proc`; số liệu cập nhật mỗi 2 giây, dừng khi đóng tab.
+7. `Ctrl+Shift+P` mở command palette; `Ctrl+1`…`Ctrl+9` chuyển tab.
+8. **Snippets** trên thanh terminal: thêm lệnh (tên + lệnh), bấm để gõ lệnh đó
+   kèm Enter vào shell.
+9. **Import from SSH Config** (ở màn hình trống hoặc trong palette) thêm các host
+   chưa có từ `~/.ssh/config` vào nhóm "SSH config"; password được hỏi ở lần
+   kết nối đầu. Form host có thêm **Tags** và **Label color**.
+10. Nút hình tròn nửa đen nửa trắng cạnh **New Host** (hoặc `Ctrl+,`) mở **Settings**:
    sáng/tối, màu nhấn và bảng màu terminal. Chọn là áp dụng ngay và được lưu lại.
 
 Danh sách host nằm ở `%APPDATA%\myconnection\hosts.json`.
@@ -84,4 +101,6 @@ Danh sách host nằm ở `%APPDATA%\myconnection\hosts.json`.
 | `src/session.zig`, `term_tab.zig`, `files_tab.zig`, `file_pane.zig` | Một kết nối và các tab của nó |
 | `src/browser.zig`, `transfers.zig` | Việc chạy nền của từng cột file, hàng đợi truyền |
 | `src/app.zig`, `host_form.zig`, `store.zig` | Cửa sổ, form host, lưu trữ |
+| `src/monitor.zig`, `monitor_tab.zig` | Đọc `/proc` của server, tab Monitor |
+| `src/commands.zig`, `snippets.zig`, `sshconfig.zig` | Command palette, snippets, nhập `~/.ssh/config` |
 | `tools/` | Kiểm tra với server thật ([hướng dẫn](tools/README.md)) |
