@@ -27,6 +27,12 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
 - **File:** hai cột máy tính / server, truyền qua **SFTP**, **SCP** hoặc **FTP**,
   cả file lẫn thư mục, có hàng đợi, tiến độ, tốc độ và nút huỷ. Kéo file từ
   Explorer thả vào cửa sổ để upload.
+- **Sửa file trên server:** chuột phải một file ở cột Server → **Edit** (hoặc nút
+  hình tài liệu). File mở trong editor của app, có tô màu cú pháp, tìm/thay thế;
+  mở được nhiều file, mỗi file một tab nhỏ phía trên. **Save** (`Ctrl+S`) ghi
+  thẳng lên server. Nếu ai đó đã sửa file trên server từ lúc bạn mở, app hỏi
+  trước khi ghi đè. Chỉ file văn bản UTF-8 dưới 5 MB; đóng tab khi còn thay đổi
+  chưa lưu thì app hỏi lại.
 - **Monitor:** CPU, RAM, swap, ổ `/`, mạng, load và uptime của server ngay cạnh
   shell, kèm biểu đồ 2 phút gần nhất. Đọc `/proc` qua một kênh SSH exec, chỉ
   chạy khi mở tab Monitor (server Linux).

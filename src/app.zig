@@ -39,6 +39,9 @@ pub const App = struct {
     delete_alert: ui.OverlayState = .{},
     delete_id: u64 = 0,
     key_alert: ui.OverlayState = .{},
+    /// A tab with edited server files not saved, asked about before closing.
+    unsaved_alert: ui.OverlayState = .{},
+    unsaved_tab: ?*Session = null,
     /// The session whose host key the dialog asks about.
     key_session: u64 = 0,
     toasts: ui.Toasts = .{},
@@ -165,6 +168,34 @@ pub const App = struct {
         _ = a.toasts.add(.{ .title = "Connect first", .description = "Key login is set up over an open connection: connect to the host with its password, then try again.", .kind = .info });
     }
 
+    /// Closes tab `i`, asking first if it has edited files not saved.
+    fn requestClose(a: *App, i: usize) void {
+        const s = a.sessions.items[i];
+        if (s.files_tab) |f| if (f.unsaved() > 0) {
+            a.unsaved_tab = s;
+            a.unsaved_alert.show();
+            return;
+        };
+        a.closeTab(i);
+    }
+
+    fn unsavedDialog(a: *App, c: *ui.Context) void {
+        const s = a.unsaved_tab orelse return;
+        const n = if (s.files_tab) |f| f.unsaved() else 0;
+        const q = if (n == 1) "Close the tab with a file not saved?" else c.print("Close the tab with {d} files not saved?", .{n});
+        switch (ui.alertDialog(c, &a.unsaved_alert, q, "Changes made in the editor since the last save are lost.", &.{ "Cancel", "Close" })) {
+            .chosen => |b| {
+                if (b == 1) for (a.sessions.items, 0..) |x, i| if (x == s) {
+                    a.closeTab(i);
+                    break;
+                };
+                a.unsaved_tab = null;
+            },
+            .dismissed => a.unsaved_tab = null,
+            .none => {},
+        }
+    }
+
     fn closeTab(a: *App, i: usize) void {
         a.releaseKeySetup(a.sessions.items[i]);
         const s = a.sessions.orderedRemove(i);
@@ -199,7 +230,7 @@ pub const App = struct {
         a.reap();
         tunnels_view.TunnelsView.autoStart(&a.store, a.sessions.items);
 
-        if (c.shortcut(.{ .key = 'w', .ctrl = true, .shift = true }) and a.sessions.items.len > 0) a.closeTab(@min(a.active, a.sessions.items.len - 1));
+        if (c.shortcut(.{ .key = 'w', .ctrl = true, .shift = true }) and a.sessions.items.len > 0) a.requestClose(@min(a.active, a.sessions.items.len - 1));
         if (c.shortcut(.{ .key = ',', .ctrl = true })) a.settings.show();
         if (c.shortcut(.{ .key = 'p', .ctrl = true, .shift = true })) a.palette.toggle();
         for (0..9) |i| {
@@ -228,6 +259,7 @@ pub const App = struct {
         if (a.prompt.view(c, &a.store)) |ans| {
             if (a.store.find(ans.host_id)) |h| a.openWith(h.*, ans.password);
         }
+        a.unsavedDialog(c);
         switch (ui.alertDialog(c, &a.delete_alert, "Delete this host?", "The saved address and password are removed. The server isn't touched.", &.{ "Cancel", "Delete" })) {
             .chosen => |b| if (b == 1) a.store.remove(a.delete_id),
             else => {},
@@ -259,7 +291,7 @@ pub const App = struct {
                 s.mode = .tunnels;
                 a.tunnels.startNew(s.host_id, s.id);
             },
-            .close_tab => if (a.sessions.items.len > 0) a.closeTab(@min(a.active, a.sessions.items.len - 1)),
+            .close_tab => if (a.sessions.items.len > 0) a.requestClose(@min(a.active, a.sessions.items.len - 1)),
             .reconnect => if (a.activeSession()) |s| {
                 a.releaseKeySetup(s);
                 s.reconnect(null);
@@ -494,7 +526,7 @@ pub const App = struct {
             ui.end(c);
             if (it.clicked and close == null) a.show(i);
         }
-        if (close) |i| a.closeTab(i);
+        if (close) |i| a.requestClose(i);
     }
 
     fn sessionView(a: *App, c: *ui.Context, s: *Session) void {
@@ -549,7 +581,7 @@ pub const App = struct {
     }
 
     fn anyDialogOpen(a: *const App) bool {
-        return a.form.dialog.open or a.prompt.dialog.open or a.delete_alert.open or a.key_alert.open or
+        return a.form.dialog.open or a.prompt.dialog.open or a.delete_alert.open or a.key_alert.open or a.unsaved_alert.open or
             a.palette.overlay.open or a.tunnels.anyOpen() or a.key_setup.dialog.open or a.snippets.dialog.open or a.snippets.list.open or a.settings.dialog.open;
     }
 

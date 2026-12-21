@@ -12,6 +12,8 @@ const Pane = @import("file_pane.zig").Pane;
 const transfers = @import("transfers.zig");
 const Queue = transfers.Queue;
 const format = @import("format.zig");
+const remote_edit = @import("remote_edit.zig");
+const RemoteFile = remote_edit.RemoteFile;
 
 /// A transfer waiting for the user's word on replacing what's at its target.
 const Pending = struct {
@@ -26,6 +28,7 @@ pub const FilesTab = struct {
     io: std.Io,
     /// The link's kind: SSH hosts choose SFTP or SCP.
     kind: std.meta.Tag(Link),
+    link: Link,
     /// A filer reached over HTTPS.
     secure: bool,
     local: Pane,
@@ -37,6 +40,13 @@ pub const FilesTab = struct {
     pending: std.ArrayList(Pending) = .empty,
     replace_count: usize = 0,
     replace_alert: ui.OverlayState = .{},
+    /// Server files open in the editor.
+    editors: std.ArrayList(*RemoteFile) = .empty,
+    /// 0 shows the panes; n the editor n - 1.
+    showing: usize = 0,
+    /// An editor with changes the user asked to close.
+    closing_editor: ?*RemoteFile = null,
+    discard_alert: ui.OverlayState = .{},
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, link: Link, start_dir: []const u8) !*FilesTab {
         const t = try gpa.create(FilesTab);
@@ -49,6 +59,7 @@ pub const FilesTab = struct {
             .gpa = gpa,
             .io = io,
             .kind = link,
+            .link = link,
             .secure = switch (link) {
                 .seaweedfs => |w| std.ascii.startsWithIgnoreCase(std.mem.trim(u8, w.host, " "), "https://"),
                 else => true,
@@ -65,6 +76,8 @@ pub const FilesTab = struct {
     }
 
     pub fn destroy(t: *FilesTab) void {
+        for (t.editors.items) |f| f.destroy();
+        t.editors.deinit(t.gpa);
         t.queue.deinit();
         t.local.deinit();
         t.remote.deinit();
@@ -93,6 +106,7 @@ pub const FilesTab = struct {
     pub fn poll(t: *FilesTab) void {
         t.local.poll();
         t.remote.poll();
+        for (t.editors.items) |f| f.poll();
         // What arrived shows up where it landed.
         if (t.queue.takeFinished(.up)) t.remote.refresh();
         if (t.queue.takeFinished(.down)) t.local.refresh();
@@ -163,11 +177,82 @@ pub const FilesTab = struct {
         t.clearPending();
     }
 
+    /// Opens the server's file `path` in the editor, or shows it if it's open.
+    pub fn edit(t: *FilesTab, path: []const u8) void {
+        for (t.editors.items, 0..) |f, i| if (std.mem.eql(u8, f.path, path)) {
+            t.showing = i + 1;
+            return;
+        };
+        const f = RemoteFile.create(t.gpa, t.io, t.link, path) catch |err| return t.remote.fail(link_mod.describe(err));
+        t.editors.append(t.gpa, f) catch {
+            f.destroy();
+            return;
+        };
+        t.showing = t.editors.items.len;
+    }
+
+    /// Files open in the editor with changes not saved.
+    pub fn unsaved(t: *const FilesTab) usize {
+        var n: usize = 0;
+        for (t.editors.items) |f| n += @intFromBool(f.dirty);
+        return n;
+    }
+
+    fn closeEditor(t: *FilesTab, f: *RemoteFile) void {
+        for (t.editors.items, 0..) |g, i| if (g == f) {
+            _ = t.editors.orderedRemove(i);
+            f.destroy();
+            if (t.showing > i + 1 or t.showing > t.editors.items.len) t.showing -= 1;
+            return;
+        };
+    }
+
+    /// The strip over the tab: the panes, then each open file.
+    fn editorStrip(t: *FilesTab, c: *ui.Context) void {
+        const th = c.theme;
+        ui.row(c, .{ .width = .fill, .padding = .{ .left = 8, .right = 8, .top = 6, .bottom = 4 }, .gap = 4, .align_items = .center, .clip = true });
+        defer ui.end(c);
+        if (ui.button(c, "Files", .{ .icon = "folder", .size = 11, .variant = if (t.showing == 0) .secondary else .ghost }).clicked) t.showing = 0;
+        var close: ?*RemoteFile = null;
+        for (t.editors.items, 0..) |f, i| {
+            ui.keyed(c, @intFromPtr(f));
+            const label = if (f.dirty) c.print("• {s}", .{f.name()}) else f.name();
+            const b = ui.button(c, label, .{ .icon = "doc.text", .size = 11, .variant = if (t.showing == i + 1) .secondary else .ghost });
+            if (b.clicked) t.showing = i + 1;
+            ui.tooltip(c, b, f.path);
+            const x = ui.button(c, "", .{ .icon = "xmark", .size = 8, .variant = .ghost });
+            if (x.clicked) close = f;
+            ui.tooltip(c, x, "Close");
+        }
+        _ = th;
+        if (close) |f| {
+            if (f.dirty or f.saving) {
+                t.closing_editor = f;
+                t.discard_alert.show();
+            } else t.closeEditor(f);
+        }
+    }
+
     pub fn view(t: *FilesTab, c: *ui.Context) void {
         const th = c.theme;
         const a = c.alloc();
         ui.column(c, .{ .width = .fill, .height = .fill });
         defer ui.end(c);
+
+        if (t.editors.items.len > 0) t.editorStrip(c);
+        const dq = if (t.closing_editor) |f| c.print("Close \"{s}\" without saving?", .{f.name()}) else "";
+        switch (ui.alertDialog(c, &t.discard_alert, dq, "Your changes since the last save are lost.", &.{ "Cancel", "Close" })) {
+            .chosen => |b| {
+                if (b == 1) if (t.closing_editor) |f| t.closeEditor(f);
+                t.closing_editor = null;
+            },
+            .dismissed => t.closing_editor = null,
+            .none => {},
+        }
+        if (t.showing > 0 and t.showing <= t.editors.items.len) {
+            remote_edit.view(c, t.editors.items[t.showing - 1]);
+            return;
+        }
 
         if (t.kind == .ftp) {
             ui.row(c, .{ .width = .fill, .padding = .xy(10, 6), .gap = 6, .align_items = .center, .background = th.warning.alpha(0.14) });
@@ -189,16 +274,21 @@ pub const FilesTab = struct {
         }
 
         var up = false;
-        var down = false;
         ui.column(c, .{ .width = .fill, .grow = 1, .clip = true });
         var sp = ui.split(c, &t.split, .{ .percent = true, .min = 240 });
         up = t.local.view(c, "This PC", "desktopcomputer") == .transfer;
         sp.second();
-        down = t.remote.view(c, "Server", "internaldrive") == .transfer;
+        const right = t.remote.view(c, "Server", "internaldrive");
         _ = sp.end();
         ui.end(c);
         if (up) t.transferChosen(a, .up);
-        if (down) t.transferChosen(a, .down);
+        switch (right) {
+            .transfer => t.transferChosen(a, .down),
+            .edit => if (t.remote.currentEntry()) |e| {
+                if (t.remote.childPath(a, e.name)) |path| t.edit(path) else |_| {}
+            },
+            .none => {},
+        }
 
         t.transfersPanel(c);
 

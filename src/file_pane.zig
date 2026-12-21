@@ -16,7 +16,7 @@ const format = @import("format.zig");
 pub const Side = enum { local, remote };
 
 /// What the files tab is asked to do after a frame.
-pub const Action = enum { none, transfer };
+pub const Action = enum { none, transfer, edit };
 
 const columns: []const ui.TableColumn = &.{
     .{ .title = "Name", .sortable = true },
@@ -39,7 +39,7 @@ pub const Pane = struct {
     failure: ?[]u8 = null,
     loading: bool = true,
     /// The menu's choice: acted on after the frame's table.
-    menu_action: enum { none, open, transfer, rename, delete, new_folder, refresh } = .none,
+    menu_action: enum { none, open, transfer, edit, rename, delete, new_folder, refresh } = .none,
     name_dialog: ui.OverlayState = .{},
     name_field: ui.TextBuffer = .{},
     /// What the name dialog does: rename this entry, or make a folder.
@@ -187,6 +187,12 @@ pub const Pane = struct {
         return .none;
     }
 
+    /// The row the selection is on.
+    pub fn currentEntry(p: *const Pane) ?Entry {
+        const row = p.table.selected orelse return null;
+        return if (row < p.order.items.len) p.entries()[p.order.items[row]] else null;
+    }
+
     fn startRename(p: *Pane, e: Entry) void {
         if (p.renaming) |r| p.gpa.free(r);
         p.renaming = p.gpa.dupe(u8, e.name) catch null;
@@ -212,6 +218,7 @@ pub const Pane = struct {
         const is_dir = row < p.order.items.len and p.entries()[p.order.items[row]].is_dir;
         if (is_dir and m.item("Open", .{ .icon = "folder" })) p.menu_action = .open;
         if (m.item(if (p.side == .local) "Upload" else "Download", .{ .icon = if (p.side == .local) "arrow.right" else "chevron.left" })) p.menu_action = .transfer;
+        if (p.side == .remote and !is_dir and m.item("Edit", .{ .icon = "doc.text" })) p.menu_action = .edit;
         m.separator();
         if (m.item("Rename…", .{ .icon = "pencil" })) p.menu_action = .rename;
         if (m.item("New Folder…", .{ .icon = "folder" })) p.menu_action = .new_folder;
@@ -233,6 +240,11 @@ pub const Pane = struct {
         ui.spacer(c);
         const some = p.table.selected != null and p.order.items.len > 0;
         if (ui.button(c, if (p.side == .local) "Upload" else "Download", .{ .icon = if (p.side == .local) "arrow.right" else "chevron.left", .size = 11, .variant = .primary, .disabled = !some }).clicked) action = .transfer;
+        if (p.side == .remote) {
+            const ed = ui.button(c, "", .{ .icon = "doc.text", .size = 11, .variant = .ghost, .disabled = !some or p.currentEntry() == null or p.currentEntry().?.is_dir });
+            if (ed.clicked) p.menu_action = .edit;
+            ui.tooltip(c, ed, "Edit");
+        }
         const rn = ui.button(c, "", .{ .icon = "pencil", .size = 11, .variant = .ghost, .disabled = !some });
         if (rn.clicked) p.menu_action = .rename;
         ui.tooltip(c, rn, "Rename");
@@ -303,13 +315,16 @@ pub const Pane = struct {
         const what = p.menu_action;
         p.menu_action = .none;
         const a = c.alloc();
-        const current: ?Entry = if (p.table.selected) |row| (if (row < p.order.items.len) p.entries()[p.order.items[row]] else null) else null;
+        const current = p.currentEntry();
         switch (what) {
             .none => {},
             .open => if (current) |e| {
                 if (p.openEntry(e, a) == .transfer) action = .transfer;
             },
             .transfer => action = .transfer,
+            .edit => if (current) |e| {
+                if (!e.is_dir) action = .edit;
+            },
             .rename => if (current) |e| p.startRename(e),
             .new_folder => p.startNewFolder(),
             .refresh => p.refresh(),

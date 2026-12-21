@@ -58,4 +58,5 @@ test {
     _ = @import("proxy.zig");
     _ = @import("tunnel.zig");
     _ = @import("keys.zig");
+    _ = @import("remote_edit.zig");
 }
