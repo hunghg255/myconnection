@@ -63,8 +63,8 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
 - **File:** hai cột máy tính / server, truyền qua **SFTP**, **SCP** hoặc **FTP**,
   cả file lẫn thư mục, có hàng đợi, tiến độ, tốc độ và nút huỷ. Kéo file từ
   Explorer thả vào cửa sổ để upload.
-- **Sửa file trên server:** chuột phải một file ở cột Server → **Edit** (hoặc nút
-  hình tài liệu). File mở trong editor của app, có tô màu cú pháp, tìm/thay thế;
+- **Sửa file trên server:** ở tab Files, double-click một file ở cột Server
+  (hoặc chuột phải → **Edit**, hoặc nút hình tài liệu). File mở trong editor của app, có tô màu cú pháp, tìm/thay thế;
   mở được nhiều file, mỗi file một tab nhỏ phía trên. **Save** (`Ctrl+S`) ghi
   thẳng lên server. Nếu ai đó đã sửa file trên server từ lúc bạn mở, app hỏi
   trước khi ghi đè. Chỉ file văn bản UTF-8 dưới 5 MB; đóng tab khi còn thay đổi
@@ -86,7 +86,8 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
 - **Command palette** (`Ctrl+Shift+P`): gõ vài chữ để kết nối host, chuyển tab,
   chạy snippet, mở Settings…
 - **Snippets:** lưu các lệnh hay gõ, chạy bằng một cú bấm từ nút **Snippets**
-  trên thanh terminal hoặc từ palette.
+  trên thanh terminal hoặc từ palette. **Manage Snippets…** để thêm, sửa (nút
+  bút chì) hoặc xoá.
 - **Sắp xếp host:** nhóm, tag và màu nhãn; ô tìm kiếm tìm cả theo tag. Nhập host
   từ `~/.ssh/config` (HostName, User, Port; bỏ qua pattern và `Match`).
 - **SeaweedFS:** duyệt và truyền file với filer của SeaweedFS qua HTTP API của
