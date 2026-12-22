@@ -400,6 +400,16 @@ pub const Store = struct {
         try s.snippets.append(s.gpa, .{ .name = name, .command = command });
     }
 
+    /// Puts a copy of `x` in place of snippet `i`. Not saved: `save` does.
+    pub fn replaceSnippet(s: *Store, i: usize, x: Snippet) !void {
+        if (i >= s.snippets.items.len) return s.addSnippet(x);
+        const name = try s.gpa.dupe(u8, x.name);
+        errdefer s.gpa.free(name);
+        const command = try s.gpa.dupe(u8, x.command);
+        s.freeSnippet(s.snippets.items[i]);
+        s.snippets.items[i] = .{ .name = name, .command = command };
+    }
+
     pub fn removeSnippet(s: *Store, i: usize) void {
         if (i >= s.snippets.items.len) return;
         s.freeSnippet(s.snippets.orderedRemove(i));

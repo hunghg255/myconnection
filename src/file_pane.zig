@@ -185,7 +185,8 @@ pub const Pane = struct {
     }
 
     fn openEntry(p: *Pane, e: Entry, a: std.mem.Allocator) Action {
-        if (!e.is_dir) return .transfer;
+        // A server's file opens in the editor; one here goes up.
+        if (!e.is_dir) return if (p.side == .remote) .edit else .transfer;
         p.goTo(p.childPath(a, e.name) catch return .none);
         return .none;
     }
@@ -311,7 +312,8 @@ pub const Pane = struct {
         switch (what) {
             .none => {},
             .open => if (current) |e| {
-                if (p.openEntry(e, a) == .transfer) action = .transfer;
+                const got = p.openEntry(e, a);
+                if (got != .none) action = got;
             },
             .transfer => action = .transfer,
             .edit => if (current) |e| {
