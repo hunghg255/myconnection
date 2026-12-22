@@ -61,7 +61,7 @@ pub const MonitorTab = struct {
         self.closing = true;
         const ch = self.ch;
         self.lock.unlock(self.io);
-        if (ch) |x| x.shutdownRead();
+        if (ch) |x| x.interrupt();
         if (self.thread) |t| t.join();
         self.gpa.destroy(self);
     }

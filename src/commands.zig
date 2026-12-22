@@ -92,12 +92,12 @@ pub fn view(a: *App, c: *ui.Context) ?Action {
         add(al, &items, &actions, .{ .title = c.print("Go to {s}", .{x.tabTitle()}), .group = "Open Tabs", .keywords = x.address, .icon = "rectangle.on.rectangle", .shortcut = if (i < 9) c.print("Ctrl+{d}", .{i + 1}) else "" }, .{ .tab = i });
     }
 
-    const can_type = if (s) |cur| cur.phase == .ready and cur.term != null and !cur.ended() else false;
+    const can_type = if (s) |cur| cur.phase == .ready and cur.activeTerminal() != null and !cur.ended() else false;
     for (a.store.snippets.items, 0..) |sn, i| {
         add(al, &items, &actions, .{ .title = c.print("Run {s}", .{sn.name}), .group = "Snippets", .keywords = sn.command, .icon = "chevron.left.forwardslash.chevron.right", .disabled = !can_type }, .{ .snippet = i });
     }
     add(al, &items, &actions, .{ .title = "Manage Snippets…", .group = "Snippets", .keywords = "commands saved", .icon = "list.bullet" }, .snippets);
-    if (s) |cur| if (cur.term) |t| {
+    if (s) |cur| if (cur.activeTerminal()) |t| {
         if (t.logPath() == null)
             add(al, &items, &actions, .{ .title = "Log This Terminal to a File", .group = "Terminal", .keywords = "record session output save", .icon = "doc.text" }, .log_start)
         else

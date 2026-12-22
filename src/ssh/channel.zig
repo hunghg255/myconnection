@@ -1,6 +1,6 @@
 //! Session channels (RFC 4254): what a shell, a command or SFTP runs in, each
 //! a stream both ways with flow control. A channel belongs to one thread at a
-//! time, bar `windowChange` and `shutdownRead`; the connection's reader thread
+//! time, bar `windowChange` and `interrupt`; the connection's reader thread
 //! fills it under the connection's lock.
 const std = @import("std");
 const wire = @import("wire.zig");
@@ -35,8 +35,8 @@ pub const Channel = struct {
     /// A reply to the request in flight.
     reply: ?bool = null,
     exit_status: ?u32 = null,
-    /// `shutdownRead` was called: `read` returns 0 at once.
-    read_stopped: bool = false,
+    /// `interrupt` was called: `read` returns 0 and `write` fails, at once.
+    interrupted: bool = false,
 
     /// Asks for a pseudo-terminal.
     pub fn requestPty(ch: *Channel, term: []const u8, cols: u32, rows: u32, width: u32, height: u32) !void {
@@ -122,8 +122,8 @@ pub const Channel = struct {
         var buf: [9 + (32 << 10)]u8 = undefined;
         while (rest.len > 0) {
             c.state_lock.lockUncancelable(c.io);
-            while (ch.remote_window == 0 and c.failure == null and !ch.remote_closed and !ch.read_stopped) c.state_cond.waitUncancelable(c.io, &c.state_lock);
-            if (c.failure != null or ch.remote_closed or ch.read_stopped) {
+            while (ch.remote_window == 0 and c.failure == null and !ch.remote_closed and !ch.interrupted) c.state_cond.waitUncancelable(c.io, &c.state_lock);
+            if (c.failure != null or ch.remote_closed or ch.interrupted) {
                 c.state_lock.unlock(c.io);
                 return error.ChannelClosed;
             }
@@ -144,8 +144,13 @@ pub const Channel = struct {
     pub fn read(ch: *Channel, out: []u8) !usize {
         const c = ch.conn;
         c.state_lock.lockUncancelable(c.io);
-        while (ch.inbound.items.len == ch.inbound_pos and !ch.remote_eof and !ch.remote_closed and c.failure == null and !ch.read_stopped) {
+        while (ch.inbound.items.len == ch.inbound_pos and !ch.remote_eof and !ch.remote_closed and c.failure == null and !ch.interrupted) {
             c.state_cond.waitUncancelable(c.io, &c.state_lock);
+        }
+        // Even with more to read: a program that keeps printing never runs out.
+        if (ch.interrupted) {
+            c.state_lock.unlock(c.io);
+            return 0;
         }
         const have = ch.inbound.items.len - ch.inbound_pos;
         const n = @min(have, out.len);
@@ -194,12 +199,12 @@ pub const Channel = struct {
         try ch.conn.t.send(&b);
     }
 
-    /// Wakes a blocked `read`, from another thread, which then returns 0; a
-    /// `write` waiting for the server's window fails.
-    pub fn shutdownRead(ch: *Channel) void {
+    /// Wakes a blocked `read` or `write`, from another thread, and ends both:
+    /// what's left is to `close` the channel. The connection goes on.
+    pub fn interrupt(ch: *Channel) void {
         const c = ch.conn;
         c.state_lock.lockUncancelable(c.io);
-        ch.read_stopped = true;
+        ch.interrupted = true;
         c.state_cond.broadcast(c.io);
         c.state_lock.unlock(c.io);
     }

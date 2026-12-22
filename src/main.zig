@@ -9,12 +9,14 @@ const myzig = @import("myzig");
 const App = @import("app.zig").App;
 const store_mod = @import("store.zig");
 const wake = @import("wake.zig");
+const widgets = @import("widgets.zig");
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const app = try myzig.App.create(init, .{ .name = "myconnection" });
     defer app.destroy();
     try wake.init(init.io);
+    myzig.ui.app_icons.* = widgets.appIcon;
     if (app.headless()) store_mod.secret_service = "myconnection-test";
 
     const data_dir = myzig.appPath(gpa, .data, "myconnection") catch null;
@@ -65,4 +67,5 @@ test {
     _ = @import("backup.zig");
     _ = @import("term_search.zig");
     _ = @import("session_log.zig");
+    _ = @import("widgets.zig");
 }

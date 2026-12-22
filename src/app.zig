@@ -22,6 +22,11 @@ const keys = @import("keys.zig");
 const builtin = @import("builtin");
 const tunnels_view = @import("tunnels_view.zig");
 const keysetup = @import("keysetup.zig");
+const widgets = @import("widgets.zig");
+
+const sidebar_width = 270;
+/// Narrower than this, a connection's bar leaves out the words by its buttons.
+const wide_window = 900;
 
 pub const App = struct {
     gpa: std.mem.Allocator,
@@ -261,10 +266,11 @@ pub const App = struct {
         for (a.sessions.items) |s| {
             s.poll();
             if (s.files_tab) |f| f.poll();
-            if (s.term) |t| {
+            for (s.terms.items) |t| {
                 t.useColors(a.store.prefs.terminal);
-                if (a.store.prefs.log_sessions and !t.log_decided) a.startLog(s, false);
+                if (a.store.prefs.log_sessions and !t.log_decided) a.startLog(s, t, false);
             }
+            if (s.takeOpenFailure()) |why| _ = a.toasts.add(.{ .title = "Couldn't open a terminal", .description = why, .kind = .@"error" });
             if (s.autoReconnect(c.time, a.store.prefs.auto_reconnect)) |wait| {
                 if (wait == 0) {
                     a.releaseKeySetup(s);
@@ -276,7 +282,18 @@ pub const App = struct {
         a.updateBroadcast();
         tunnels_view.TunnelsView.autoStart(&a.store, a.sessions.items);
 
-        if (c.shortcut(.{ .key = 'w', .ctrl = true, .shift = true }) and a.sessions.items.len > 0) a.requestClose(@min(a.active, a.sessions.items.len - 1));
+        const current: ?*Session = if (a.sessions.items.len > 0) a.sessions.items[@min(a.active, a.sessions.items.len - 1)] else null;
+        if (c.shortcut(.{ .key = 'w', .ctrl = true, .shift = true })) {
+            if (current) |s| {
+                // The tab goes with its last terminal, or from its files.
+                if (s.mode == .terminal and s.terms.items.len > 1) {
+                    s.closeTerminal(@min(s.active_term, s.terms.items.len - 1));
+                } else a.requestClose(@min(a.active, a.sessions.items.len - 1));
+            }
+        }
+        if (c.shortcut(.{ .key = 't', .ctrl = true, .shift = true })) if (current) |s| s.addTerminal();
+        if (c.shortcut(.{ .key = ui.Shortcut.tab, .ctrl = true })) if (current) |s| s.cycleTerminal(1);
+        if (c.shortcut(.{ .key = ui.Shortcut.tab, .ctrl = true, .shift = true })) if (current) |s| s.cycleTerminal(-1);
         if (c.shortcut(.{ .key = ',', .ctrl = true })) a.settings.show();
         if (c.shortcut(.{ .key = 'p', .ctrl = true, .shift = true })) a.palette.toggle();
         if (c.shortcut(.{ .key = 'f', .ctrl = true, .shift = true })) a.findInTerminal();
@@ -347,8 +364,8 @@ pub const App = struct {
             .backup => a.settings.backup.startSave(),
             .find => a.findInTerminal(),
             .dashboard => a.toggleDashboard(),
-            .log_start => if (a.activeSession()) |s| a.startLog(s, true),
-            .log_stop => if (a.activeSession()) |s| if (s.term) |t| t.stopLog(),
+            .log_start => if (a.activeSession()) |s| if (s.activeTerminal()) |t| a.startLog(s, t, true),
+            .log_stop => if (a.activeSession()) |s| if (s.activeTerminal()) |t| t.stopLog(),
             .logs_folder => settings.openLogsFolder(),
             .restore => a.settings.backup.startRestore(),
             .import_mobaxterm => a.importMobaXterm(),
@@ -384,7 +401,7 @@ pub const App = struct {
     fn typeSnippet(a: *App, i: usize) void {
         if (i >= a.store.snippets.items.len) return;
         const s = a.activeSession() orelse return;
-        const t = s.term orelse return;
+        const t = typable(s) orelse return;
         s.mode = .terminal;
         s.want_focus = true;
         t.send(a.store.snippets.items[i].command);
@@ -496,19 +513,15 @@ pub const App = struct {
 
     fn sidebar(a: *App, c: *ui.Context) void {
         const th = c.theme;
-        ui.column(c, .{ .width = .{ .px = 270 }, .height = .fill, .background = th.surface, .clip = true });
+        ui.column(c, .{ .width = .{ .px = sidebar_width }, .height = .fill, .background = th.surface, .clip = true });
         defer ui.end(c);
         ui.row(c, .{ .width = .fill, .padding = .{ .left = 14, .right = 8, .top = 12, .bottom = 8 }, .align_items = .center, .gap = 6 });
         ui.text(c, "Hosts", .{ .size = 15, .weight = .semibold });
         ui.spacer(c);
-        const add = ui.button(c, "New Host", .{ .icon = "plus", .size = 11, .variant = .primary });
+        const add = ui.button(c, "New Host", .{ .icon = "plus", .size = 13, .variant = .primary });
         if (add.clicked) a.form.startNew();
-        const cmd = ui.button(c, "", .{ .icon = "command", .size = 12, .variant = .ghost });
-        ui.tooltip(c, cmd, "Commands (Ctrl+Shift+P)");
-        if (cmd.clicked) a.palette.show();
-        const gear = ui.button(c, "", .{ .icon = "circle.lefthalf.filled", .size = 12, .variant = .ghost });
-        ui.tooltip(c, gear, "Settings (Ctrl+,)");
-        if (gear.clicked) a.settings.show();
+        if (widgets.iconButton(c, "command", "Commands (Ctrl+Shift+P)", .{ .side = 30, .icon = 15 }).clicked) a.palette.show();
+        if (widgets.iconButton(c, "settings", "Settings (Ctrl+,)", .{ .side = 30, .icon = 15 }).clicked) a.settings.show();
         ui.end(c);
         ui.row(c, .{ .width = .fill, .padding = .{ .left = 10, .right = 10, .bottom = 8 } });
         _ = ui.textField(c, &a.search, .{ .width = .fill, .size = 12, .placeholder = "Search", .label = "Search hosts" });
@@ -521,7 +534,7 @@ pub const App = struct {
         for (groups) |g| {
             if (groups.len > 1 or g.len > 0) {
                 ui.row(c, .{ .padding = .{ .left = 6, .top = 8, .bottom = 2 }, .gap = 5, .align_items = .center });
-                ui.icon(c, "folder", .{ .size = 11, .color = th.muted });
+                ui.icon(c, "folder", .{ .size = 12, .frame = 16, .color = th.muted });
                 ui.text(c, if (g.len > 0) g else "Ungrouped", .{ .size = 11, .weight = .semibold, .color = th.muted });
                 ui.end(c);
             }
@@ -555,10 +568,10 @@ pub const App = struct {
         const label = settings.labelColor(h.color);
         _ = c.leaf(.{ .width = .{ .px = 3 }, .height = .{ .px = 26 }, .radius = 2, .background = label }, .none, null);
         ui.icon(c, switch (h.protocol) {
-            .ssh => "terminal",
+            .ssh => "server",
             .ftp => "globe",
             .seaweedfs => "internaldrive",
-        }, .{ .size = 15, .color = if (open_at != null) th.success else th.muted });
+        }, .{ .size = 15, .frame = 20, .color = if (open_at != null) th.success else th.muted });
         ui.column(c, .{ .width = .fill, .grow = 1, .clip = true, .gap = 1 });
         ui.text(c, h.label(), .{ .size = 13, .weight = .medium });
         const where = if (h.user.len > 0) c.print("{s}@{s}:{d}", .{ h.user, h.host, h.port }) else c.print("{s}:{d}", .{ h.host, h.port });
@@ -582,8 +595,7 @@ pub const App = struct {
             ui.end(c);
         }
         ui.end(c);
-        const edit = ui.button(c, "", .{ .icon = "pencil", .size = 10, .variant = .ghost });
-        ui.tooltip(c, edit, "Edit");
+        const edit = widgets.iconButton(c, "pencil", "Edit", .{});
         ui.end(c);
         if (edit.clicked) {
             a.form.startEdit(a.gpa, h);
@@ -615,7 +627,7 @@ pub const App = struct {
         const th = c.theme;
         ui.column(c, .{ .width = .fill, .height = .fill, .align_items = .center, .justify = .center, .gap = 10 });
         defer ui.end(c);
-        ui.icon(c, "terminal", .{ .size = 40, .color = th.muted });
+        ui.icon(c, "server", .{ .size = 40, .color = th.muted });
         ui.text(c, "myconnection", .{ .size = 22, .weight = .semibold });
         ui.text(c, if (a.store.hosts.items.len > 0) "Click a host on the left to connect." else "Add your first server to get started.", .{ .size = 13, .color = th.muted });
         if (a.store.hosts.items.len == 0) {
@@ -636,41 +648,40 @@ pub const App = struct {
 
     fn tabStrip(a: *App, c: *ui.Context) void {
         const th = c.theme;
-        ui.row(c, .{ .width = .fill, .height = .{ .px = 34 }, .padding = .xy(6, 4), .gap = 4, .scroll = true, .scrollbar = false, .align_items = .stretch, .background = th.surface });
-        defer ui.end(c);
+        ui.row(c, .{ .width = .fill, .height = .{ .px = 42 }, .padding = .xy(8, 6), .gap = 4, .scroll = true, .scrollbar = false, .align_items = .stretch, .background = th.surface });
         var close: ?usize = null;
         for (a.sessions.items, 0..) |s, i| {
             ui.keyed(c, s.id);
             const is_active = a.active == i;
-            const it = ui.pressable(c, .{ .direction = .row, .padding = .{ .left = 10, .right = 3 }, .gap = 6, .align_items = .center, .radius = 5, .background = if (is_active) th.background else null, .border = if (is_active) th.border else null }, if (is_active) null else th.surface_hover);
+            const it = ui.pressable(c, .{ .direction = .row, .padding = .{ .left = 12, .right = 5 }, .gap = 8, .align_items = .center, .radius = 7, .background = th.text.alpha(if (is_active) 0.1 else 0.03) }, if (is_active) null else th.text.alpha(0.06));
             const color = switch (s.phase) {
                 .connecting => th.warning,
                 .failed => if (s.wants_passphrase or s.retry_at != null) th.warning else th.danger,
                 .ready => if (s.retry_at != null) th.warning else if (s.ended()) th.muted else th.success,
             };
-            _ = c.leaf(.{ .width = .{ .px = 7 }, .height = .{ .px = 7 }, .radius = 4, .background = color }, .none, null);
+            _ = c.leaf(.{ .width = .{ .px = 8 }, .height = .{ .px = 8 }, .radius = 4, .background = color }, .none, null);
             if (a.store.find(s.host_id)) |h| if (settings.labelColor(h.color)) |lc| {
                 _ = c.leaf(.{ .width = .{ .px = 3 }, .height = .{ .px = 14 }, .radius = 2, .background = lc }, .none, null);
             };
             const live = s.activeTunnels();
             if (live > 0) {
-                ui.icon(c, "arrow.triangle.branch", .{ .size = 10, .color = th.accent });
-                if (live > 1) ui.text(c, c.print("{d}", .{live}), .{ .size = 10, .color = th.muted });
+                ui.icon(c, "arrow.triangle.branch", .{ .size = 11, .frame = 14, .color = th.accentInk() });
+                if (live > 1) ui.text(c, c.print("{d}", .{live}), .{ .size = 11, .color = th.muted });
             }
-            ui.text(c, s.tabTitle(), .{ .size = 12, .weight = if (is_active) .medium else .regular, .color = if (is_active) th.text else th.muted });
-            if (ui.button(c, "", .{ .icon = "xmark", .size = 9, .variant = .ghost }).clicked) close = i;
+            const style: ui.TextStyle = .{ .size = 13, .weight = if (is_active) .medium else .regular, .color = if (is_active) th.text else th.muted };
+            ui.text(c, widgets.fit(c, s.tabTitle(), style, 180), style);
+            if (closeButton(c, it, is_active, "Close Connection")) close = i;
             ui.end(c);
             if (it.clicked and close == null) a.show(i);
         }
-        if (close) |i| a.requestClose(i);
         if (a.sshTabs() >= 1) {
             ui.spacer(c);
-            const d = ui.button(c, "", .{ .icon = "gauge.with.dots.needle.33percent", .size = 11, .variant = if (a.dashboard) .primary else .ghost });
+            const d = ui.button(c, "", .{ .icon = "gauge.with.dots.needle.33percent", .size = 13, .variant = if (a.dashboard) .primary else .ghost });
             ui.tooltip(c, d, if (a.dashboard) "Back to the tab" else "All servers at a glance");
             if (d.clicked) a.toggleDashboard();
         }
         if (a.sshTabs() >= 2) {
-            const g = ui.button(c, "", .{ .icon = "square.grid.2x2", .size = 11, .variant = if (a.grid and !a.dashboard) .primary else .ghost });
+            const g = ui.button(c, "", .{ .icon = "square.grid.2x2", .size = 13, .variant = if (a.grid and !a.dashboard) .primary else .ghost });
             ui.tooltip(c, g, if (a.grid) "Show one tab" else "Show the terminals side by side");
             if (g.clicked) {
                 if (a.dashboard) {
@@ -679,6 +690,9 @@ pub const App = struct {
                 } else a.toggleGrid();
             }
         }
+        ui.end(c);
+        ui.divider(c);
+        if (close) |i| a.requestClose(i);
     }
 
     fn sshTabs(a: *const App) usize {
@@ -694,8 +708,7 @@ pub const App = struct {
     }
 
     /// Starts writing `s`'s terminal to a file; `tell`: a toast says where.
-    fn startLog(a: *App, s: *Session, tell: bool) void {
-        const t = s.term orelse return;
+    fn startLog(a: *App, s: *Session, t: *term_tab.TermTab, tell: bool) void {
         var buf: [1100]u8 = undefined;
         const dir = settings.logsDir(&buf) orelse {
             t.log_decided = true;
@@ -729,7 +742,7 @@ pub const App = struct {
         } else {
             const start = ui.button(c, "", .{ .size = 11, .icon = "doc.text", .variant = .ghost });
             ui.tooltip(c, start, "Log this terminal to a file");
-            if (start.clicked) a.startLog(s, true);
+            if (start.clicked) a.startLog(s, t, true);
         }
     }
 
@@ -745,7 +758,7 @@ pub const App = struct {
     fn findInTerminal(a: *App) void {
         a.dashboard = false;
         const s = a.activeSession() orelse return;
-        const t = s.term orelse return;
+        const t = s.activeTerminal() orelse return;
         if (!a.showsGrid()) s.mode = .terminal;
         t.find();
     }
@@ -767,7 +780,8 @@ pub const App = struct {
     /// A terminal that can be typed into.
     fn typable(s: *Session) ?*term_tab.TermTab {
         if (s.protocol != .ssh or s.phase != .ready or s.ended()) return null;
-        return s.term;
+        const t = s.activeTerminal() orelse return null;
+        return if (t.ended.load(.acquire)) null else t;
     }
 
     /// The terminals that take what's typed into the active one, this frame.
@@ -856,7 +870,7 @@ pub const App = struct {
             _ = c.leaf(.{ .width = .{ .px = 3 }, .height = .{ .px = 12 }, .radius = 2, .background = lc }, .none, null);
         };
         ui.text(c, s.tabTitle(), .{ .size = 11, .weight = if (is_active) .semibold else .regular, .color = if (is_active) th.text else th.muted });
-        if (s.title) |t| if (s.phase == .ready) ui.text(c, t, .{ .size = 10, .color = th.muted });
+        if (s.phase == .ready) if (s.activeTerminal()) |t| if (t.title) |title| ui.text(c, title, .{ .size = 10, .color = th.muted });
         ui.spacer(c);
         if (a.broadcasting and typable(s) != null) {
             var takes = !s.broadcast_skip;
@@ -876,7 +890,7 @@ pub const App = struct {
         ui.end(c);
         ui.column(c, .{ .width = .fill, .grow = 1, .clip = true, .align_items = .center, .justify = .center, .gap = 8 });
         defer ui.end(c);
-        if (s.phase == .ready) if (s.term) |t| {
+        if (s.phase == .ready) if (s.activeTerminal()) |t| {
             if (is_active and s.want_focus and !a.anyDialogOpen()) {
                 c.focus = 0;
                 s.want_focus = false;
@@ -909,6 +923,17 @@ pub const App = struct {
         }
     }
 
+    /// A tab's close button, there while the tab is the active one or hovered:
+    /// its room is always kept, so nothing moves. A middle click closes too.
+    fn closeButton(c: *ui.Context, tab: ui.Interaction, is_active: bool, tip: []const u8) bool {
+        const middle = tab.hovered and c.input.middle_pressed;
+        if (!is_active and !tab.hovered) {
+            _ = c.leaf(.{ .width = .{ .px = 20 }, .height = .{ .px = 20 } }, .none, null);
+            return middle;
+        }
+        return widgets.iconButton(c, "xmark", tip, .{ .side = 20, .icon = 11 }).clicked or middle;
+    }
+
     fn sessionView(a: *App, c: *ui.Context, s: *Session) void {
         const th = c.theme;
         switch (s.phase) {
@@ -921,41 +946,13 @@ pub const App = struct {
             .failed => a.failedView(c, s),
             .ready => {
                 if (s.protocol == .ssh) {
-                    ui.row(c, .{ .width = .fill, .padding = .xy(8, 5), .gap = 8, .align_items = .center });
-                    var mode: usize = @backingInt(s.mode);
-                    if (ui.segmented(c, &.{ "Terminal", "Files", "Monitor", "Tunnels" }, &mode)) {
-                        s.mode = @fromBackingInt(@intCast(mode));
-                        s.want_focus = true;
-                    }
-                    ui.spacer(c);
-                    if (s.mode == .terminal) {
-                        if (s.term) |t| a.logControls(c, s, t);
-                        if (a.snippets.button(c, &a.store, !s.ended())) |i| a.typeSnippet(i);
-                    }
-                    if (s.ended()) {
-                        if (s.retry_at) |at| {
-                            ui.text(c, c.print("Connection lost. Reconnecting in {d} s…", .{@as(u32, @intFromFloat(@ceil(@max(0, at - c.time))))}), .{ .size = 12, .color = th.muted });
-                            if (ui.button(c, "Stop", .{ .size = 11 }).clicked) s.stopRetrying();
-                            if (ui.button(c, "Reconnect Now", .{ .size = 11, .variant = .primary, .icon = "arrow.clockwise" }).clicked) {
-                                a.releaseKeySetup(s);
-                                s.reconnect(null);
-                            }
-                        } else {
-                            ui.text(c, if (s.lost()) "Connection lost" else "Disconnected", .{ .size = 12, .color = th.muted });
-                            if (ui.button(c, "Reconnect", .{ .size = 11, .variant = .primary, .icon = "arrow.clockwise" }).clicked) {
-                                a.releaseKeySetup(s);
-                                s.reconnect(null);
-                            }
-                        }
-                    } else if (s.title) |t| {
-                        ui.text(c, t, .{ .size = 11, .color = th.muted });
-                    }
-                    ui.end(c);
+                    a.sessionBar(c, s);
+                    ui.divider(c);
                 }
                 if (s.phase != .ready) return;
                 ui.column(c, .{ .width = .fill, .grow = 1, .clip = true });
                 switch (s.mode) {
-                    .terminal => if (s.term) |t| {
+                    .terminal => if (s.activeTerminal()) |t| {
                         // Whatever had the keyboard gives it up: what's typed
                         // next is for the shell.
                         if (s.want_focus and !a.anyDialogOpen()) {
@@ -963,7 +960,7 @@ pub const App = struct {
                             s.want_focus = false;
                         }
                         t.view(c);
-                    },
+                    } else a.noTerminal(c, s),
                     .files => if (s.files_tab) |f| f.view(c),
                     .monitor => if (s.monitor) |m| m.view(c),
                     .tunnels => a.tunnels.view(c, &a.store, s),
@@ -971,6 +968,120 @@ pub const App = struct {
                 ui.end(c);
             },
         }
+    }
+
+    /// Over a connection: what it shows, its terminals, and what either needs.
+    fn sessionBar(a: *App, c: *ui.Context, s: *Session) void {
+        const th = c.theme;
+        ui.row(c, .{ .width = .fill, .height = .{ .px = 44 }, .padding = .xy(8, 0), .gap = 8, .align_items = .center });
+        defer ui.end(c);
+        var mode: usize = @backingInt(s.mode);
+        if (ui.segmented(c, &.{ "Terminal", "Files", "Monitor", "Tunnels" }, &mode)) {
+            s.mode = @fromBackingInt(@intCast(mode));
+            s.want_focus = true;
+        }
+        const lost = s.ended();
+        const shell_ended = s.mode == .terminal and !lost and if (s.activeTerminal()) |t| t.ended.load(.acquire) else false;
+        if (s.mode == .terminal) {
+            _ = c.leaf(.{ .width = .{ .px = 1 }, .height = .{ .px = 20 }, .background = th.border }, .none, null);
+            a.terminalTabs(c, s, lost or shell_ended);
+        }
+        ui.spacer(c);
+        if (s.mode == .terminal) {
+            if (s.activeTerminal()) |t| a.logControls(c, s, t);
+            if (a.snippets.button(c, &a.store, !lost and !shell_ended)) |i| a.typeSnippet(i);
+        }
+        if (lost) {
+            if (s.retry_at) |at| {
+                ui.text(c, c.print("Connection lost. Reconnecting in {d} s…", .{@as(u32, @intFromFloat(@ceil(@max(0, at - c.time))))}), .{ .size = 13, .color = th.muted });
+                if (ui.button(c, "Stop", .{ .size = 13 }).clicked) s.stopRetrying();
+                if (ui.button(c, "Reconnect Now", .{ .size = 13, .variant = .primary, .icon = "arrow.clockwise" }).clicked) {
+                    a.releaseKeySetup(s);
+                    s.reconnect(null);
+                }
+            } else {
+                if (c.size.w >= wide_window) ui.text(c, if (s.lost()) "Connection lost" else "Disconnected", .{ .size = 13, .color = th.muted });
+                if (ui.button(c, "Reconnect", .{ .size = 13, .variant = .primary, .icon = "arrow.clockwise" }).clicked) {
+                    a.releaseKeySetup(s);
+                    s.reconnect(null);
+                }
+            }
+        } else if (shell_ended) {
+            if (c.size.w >= wide_window) ui.text(c, "Shell ended", .{ .size = 13, .color = th.muted });
+            if (ui.button(c, "Restart", .{ .size = 13, .variant = .primary, .icon = "arrow.clockwise" }).clicked) {
+                s.closeTerminal(s.active_term);
+                s.addTerminal();
+            }
+        } else if (s.mode == .files) {
+            if (s.files_tab) |f| f.methodPicker(c);
+        }
+    }
+
+    /// The connection's terminals and a new one. The tabs share the room there
+    /// is, narrower as they're more, and past that they scroll.
+    fn terminalTabs(_: *App, c: *ui.Context, s: *Session, has_notice: bool) void {
+        const th = c.theme;
+        const gap = 4;
+        const n = s.terms.items.len;
+        const count: f32 = @floatFromInt(n);
+        // What else the bar holds: the mode switch, the add button, a notice.
+        const others: f32 = sidebar_width + 432 + @as(f32, if (!has_notice) 0 else if (c.size.w >= wide_window) 230 else 140);
+        const room = @max(100, c.size.w - others);
+        const width = std.math.clamp(@floor(room / @max(count, 1)) - gap, 96, 172);
+        const total = @max(0, count * (width + gap) - gap);
+        const shown = @min(total, room);
+        // Narrow tabs give the icon's room to the name.
+        const roomy = width >= 130;
+
+        var close: ?usize = null;
+        if (n > 0) {
+            ui.keyed(c, s.id);
+            const strip = c.open(.{ .direction = .row, .width = .{ .px = shown }, .height = .{ .px = 30 }, .gap = gap, .scroll = true, .scrollbar = false, .align_items = .stretch }, null);
+            // Brings the active tab into view, when it becomes it.
+            const active = s.activeTerminal().?.id;
+            if (s.revealed_term != active) {
+                s.revealed_term = active;
+                const id = c.node(strip).id;
+                const left = @as(f32, @floatFromInt(s.active_term)) * (width + gap);
+                const at = c.scroll.get(id) orelse 0;
+                c.scroll.put(c.gpa, id, std.math.clamp(std.math.clamp(at, left + width - shown, left), 0, total - shown)) catch {};
+            }
+            for (s.terms.items, 0..) |t, i| {
+                ui.keyed(c, t.id);
+                const is_active = s.active_term == i;
+                const ended = t.ended.load(.acquire);
+                const it = ui.pressable(c, .{ .direction = .row, .width = .{ .px = width }, .min_width = width, .padding = .{ .left = 8, .right = 4 }, .gap = 6, .align_items = .center, .radius = 6, .clip = true, .background = th.text.alpha(if (is_active) 0.1 else 0.03) }, if (is_active) null else th.text.alpha(0.06));
+                if (roomy) ui.icon(c, "square-terminal", .{ .size = 13, .frame = 16, .color = if (is_active and !ended) th.accentInk() else th.muted });
+                const style: ui.TextStyle = .{ .size = 12, .weight = if (is_active) .medium else .regular, .color = if (is_active and !ended) th.text else th.muted };
+                // Its paddings, icon, number and close button, and the gaps.
+                var text_room: f32 = if (roomy) width - 40 else width - 18;
+                if (n > 1) {
+                    const number = c.print("{d}", .{i + 1});
+                    ui.text(c, number, style);
+                    text_room -= c.text.width(number, style) + 38;
+                }
+                ui.text(c, widgets.fit(c, widgets.shellName(t.title), style, text_room), style);
+                ui.spacer(c);
+                // The last one goes with its connection, from the tab above.
+                if (n > 1 and closeButton(c, it, is_active, "Close Terminal")) close = i;
+                ui.end(c);
+                if (t.title) |title| ui.tooltip(c, it, title);
+                if (it.clicked and close == null) s.showTerminal(i);
+            }
+            ui.end(c);
+        }
+        if (close) |i| s.closeTerminal(i);
+        if (s.openingTerminal()) {
+            ui.spinner(c, .{ .size = 16 });
+        } else if (widgets.iconButton(c, "plus", "New Terminal (Ctrl+Shift+T)", .{ .icon = 15, .disabled = s.disconnected() }).clicked) s.addTerminal();
+    }
+
+    /// The last shell ended and its replacement didn't open.
+    fn noTerminal(_: *App, c: *ui.Context, s: *Session) void {
+        ui.column(c, .{ .width = .fill, .height = .fill, .align_items = .center, .justify = .center, .gap = 12 });
+        defer ui.end(c);
+        ui.text(c, "No terminal open", .{ .size = 13, .color = c.theme.muted });
+        if (ui.button(c, "New Terminal", .{ .size = 13, .variant = .primary, .icon = "plus", .disabled = s.disconnected() }).clicked) s.addTerminal();
     }
 
     fn anyDialogOpen(a: *const App) bool {
@@ -985,10 +1096,10 @@ pub const App = struct {
         if (s.wants_passphrase) {
             ui.text(c, c.print("Unlock the key for {s}", .{s.address}), .{ .size = 15, .weight = .semibold });
         } else if (s.retry_at != null) {
-            ui.icon(c, "arrow.clockwise", .{ .size = 28, .color = th.warning });
+            ui.icon(c, "arrow.clockwise", .{ .size = 32, .color = th.warning });
             ui.text(c, c.print("Lost the connection to {s}", .{s.address}), .{ .size = 15, .weight = .semibold });
         } else {
-            ui.icon(c, "exclamationmark.triangle", .{ .size = 28, .color = th.danger });
+            ui.icon(c, "exclamationmark.triangle", .{ .size = 32, .color = th.danger });
             ui.text(c, c.print("Couldn't connect to {s}", .{s.address}), .{ .size = 15, .weight = .semibold });
         }
         ui.column(c, .{ .width = .{ .px = 420 }, .align_items = .center });
@@ -1015,7 +1126,7 @@ pub const App = struct {
                 s.reconnect(pw);
                 a.retry_password.set("");
             }
-        } else if (ui.button(c, "Try Again", .{ .size = 12, .variant = .primary, .icon = "arrow.clockwise" }).clicked) s.reconnect(null);
+        } else if (ui.button(c, "Try Again", .{ .size = 13, .variant = .primary, .icon = "arrow.clockwise" }).clicked) s.reconnect(null);
     }
 
     /// Asks about the first host key that needs an answer; answers the rest of

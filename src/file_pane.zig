@@ -12,6 +12,7 @@ const browser_mod = @import("browser.zig");
 const Browser = browser_mod.Browser;
 const Listing = browser_mod.Listing;
 const format = @import("format.zig");
+const widgets = @import("widgets.zig");
 
 pub const Side = enum { local, remote };
 
@@ -219,12 +220,12 @@ pub const Pane = struct {
         const p: *Pane = @ptrCast(@alignCast(ctx));
         const is_dir = row < p.order.items.len and p.entries()[p.order.items[row]].is_dir;
         if (is_dir and m.item("Open", .{ .icon = "folder" })) p.menu_action = .open;
-        if (m.item(if (p.side == .local) "Upload" else "Download", .{ .icon = if (p.side == .local) "arrow.right" else "chevron.left" })) p.menu_action = .transfer;
+        if (m.item(if (p.side == .local) "Upload" else "Download", .{ .icon = if (p.side == .local) "upload" else "download" })) p.menu_action = .transfer;
         if (p.side == .remote and !is_dir and m.item("Edit", .{ .icon = "doc.text" })) p.menu_action = .edit;
         if (p.side == .remote and is_dir and p.terminal and m.item("Open in Terminal", .{ .icon = "terminal" })) p.menu_action = .cd;
         m.separator();
         if (m.item("Rename…", .{ .icon = "pencil" })) p.menu_action = .rename;
-        if (m.item("New Folder…", .{ .icon = "folder" })) p.menu_action = .new_folder;
+        if (m.item("New Folder…", .{ .icon = "folder-plus" })) p.menu_action = .new_folder;
         if (m.item("Refresh", .{ .icon = "arrow.clockwise" })) p.menu_action = .refresh;
         m.separator();
         if (m.item(if (p.side == .local) "Move to Recycle Bin…" else "Delete…", .{ .icon = "trash" })) p.menu_action = .delete;
@@ -238,41 +239,29 @@ pub const Pane = struct {
         defer ui.end(c);
 
         ui.row(c, .{ .width = .fill, .padding = .xy(10, 6), .gap = 4, .align_items = .center });
-        ui.icon(c, icon, .{ .size = 13, .color = th.muted });
-        ui.text(c, title, .{ .size = 12, .weight = .semibold });
+        ui.icon(c, icon, .{ .size = 13, .frame = 18, .color = th.muted });
+        ui.text(c, title, .{ .size = 13, .weight = .semibold });
         ui.spacer(c);
         const some = p.table.selected != null and p.order.items.len > 0;
-        if (ui.button(c, if (p.side == .local) "Upload" else "Download", .{ .icon = if (p.side == .local) "arrow.right" else "chevron.left", .size = 11, .variant = .primary, .disabled = !some }).clicked) action = .transfer;
+        if (ui.button(c, if (p.side == .local) "Upload" else "Download", .{ .icon = if (p.side == .local) "upload" else "download", .size = 13, .variant = .primary, .disabled = !some }).clicked) action = .transfer;
         if (p.side == .remote) {
-            const ed = ui.button(c, "", .{ .icon = "doc.text", .size = 11, .variant = .ghost, .disabled = !some or p.currentEntry() == null or p.currentEntry().?.is_dir });
-            if (ed.clicked) p.menu_action = .edit;
-            ui.tooltip(c, ed, "Edit");
+            if (widgets.iconButton(c, "doc.text", "Edit", .{ .disabled = !some or p.currentEntry() == null or p.currentEntry().?.is_dir }).clicked) p.menu_action = .edit;
         }
-        const rn = ui.button(c, "", .{ .icon = "pencil", .size = 11, .variant = .ghost, .disabled = !some });
-        if (rn.clicked) p.menu_action = .rename;
-        ui.tooltip(c, rn, "Rename");
-        const del = ui.button(c, "", .{ .icon = "trash", .size = 11, .variant = .ghost, .disabled = !some });
-        if (del.clicked) p.menu_action = .delete;
-        ui.tooltip(c, del, if (p.side == .local) "Move to the Recycle Bin" else "Delete");
+        if (widgets.iconButton(c, "pencil", "Rename", .{ .disabled = !some }).clicked) p.menu_action = .rename;
+        if (widgets.iconButton(c, "trash", if (p.side == .local) "Move to the Recycle Bin" else "Delete", .{ .disabled = !some }).clicked) p.menu_action = .delete;
         ui.end(c);
 
         ui.row(c, .{ .width = .fill, .padding = .{ .left = 10, .right = 10, .bottom = 6 }, .gap = 4, .align_items = .center });
-        const up = ui.button(c, "", .{ .icon = "arrow.up", .size = 11, .variant = .ghost, .disabled = browser_mod.isDriveList(p.path.items) and p.side == .local });
-        if (up.clicked) p.goTo(p.parentOf());
-        ui.tooltip(c, up, "Up one level");
+        if (widgets.iconButton(c, "arrow.up", "Up one level", .{ .disabled = browser_mod.isDriveList(p.path.items) and p.side == .local }).clicked) p.goTo(p.parentOf());
         const res = ui.textField(c, &p.path_field, .{ .width = .fill, .size = 12, .label = "Path", .placeholder = if (p.side == .local) "This PC" else "/" });
         if (res.submitted) p.goTo(std.mem.trim(u8, p.path_field.text(), " "));
-        const again = ui.button(c, "", .{ .icon = "arrow.clockwise", .size = 11, .variant = .ghost });
-        if (again.clicked) p.refresh();
-        ui.tooltip(c, again, "Refresh");
-        const nf = ui.button(c, "", .{ .icon = "plus", .size = 11, .variant = .ghost });
-        if (nf.clicked) p.menu_action = .new_folder;
-        ui.tooltip(c, nf, "New folder");
+        if (widgets.iconButton(c, "arrow.clockwise", "Refresh", .{}).clicked) p.refresh();
+        if (widgets.iconButton(c, "folder-plus", "New folder", .{}).clicked) p.menu_action = .new_folder;
         ui.end(c);
 
         if (p.failure) |f| {
             ui.row(c, .{ .width = .fill, .padding = .xy(10, 6), .gap = 6, .align_items = .center, .background = th.danger.alpha(0.12) });
-            ui.icon(c, "exclamationmark.triangle", .{ .size = 12, .color = th.danger });
+            ui.icon(c, "exclamationmark.triangle", .{ .size = 13, .frame = 18, .color = th.danger });
             ui.text(c, f, .{ .size = 12, .color = th.danger, .wrap = true });
             ui.end(c);
         }
@@ -296,7 +285,7 @@ pub const Pane = struct {
                 while (tb.cell()) |col| switch (col) {
                     0 => {
                         ui.row(c, .{ .gap = 6, .align_items = .center, .clip = true });
-                        ui.icon(c, if (e.is_dir) "folder" else "doc", .{ .size = 13, .color = if (e.is_dir) th.accent else th.muted });
+                        ui.icon(c, if (e.is_dir) "folder" else "doc", .{ .size = 13, .frame = 18, .color = if (e.is_dir) th.accentInk() else th.muted });
                         ui.text(c, e.name, .{ .size = 12, .color = tb.textColor() });
                         ui.end(c);
                     },

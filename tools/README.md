@@ -20,6 +20,7 @@ key (Ed25519, ECDSA, RSA, with and without a passphrase), a key the server
 lacks, and the password after it; with `SSH_AUTH_SOCK` set, login with each key
 of that agent (load `src/ssh/testkeys` k_ed, k_ec, k_rsa and k_ec384 with
 `ssh-add`; the last one the server lacks); a shell with a PTY and a resize;
+several shells on one connection, closing one, and the server's session limit;
 checksums of large transfers both ways, with rekeys the server and the client
 start; a remote forward that a direct-tcpip channel reaches, and that stops; a jump
 host (2222 to 2311, `jump` after the password runs only that), and its closing; a server that goes silent; and whole directory trees over SFTP, SCP and

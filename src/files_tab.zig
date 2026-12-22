@@ -14,6 +14,7 @@ const Queue = transfers.Queue;
 const format = @import("format.zig");
 const remote_edit = @import("remote_edit.zig");
 const RemoteFile = remote_edit.RemoteFile;
+const widgets = @import("widgets.zig");
 
 /// A transfer waiting for the user's word on replacing what's at its target.
 const Pending = struct {
@@ -274,6 +275,12 @@ pub const FilesTab = struct {
         }
     }
 
+    /// What carries the files, for the bar over an SSH connection.
+    pub fn methodPicker(t: *FilesTab, c: *ui.Context) void {
+        ui.text(c, "Transfer with", .{ .size = 12, .color = c.theme.muted });
+        _ = ui.segmented(c, &.{ "SFTP", "SCP" }, &t.method);
+    }
+
     pub fn view(t: *FilesTab, c: *ui.Context) void {
         const th = c.theme;
         const a = c.alloc();
@@ -297,7 +304,7 @@ pub const FilesTab = struct {
 
         if (t.kind == .ftp) {
             ui.row(c, .{ .width = .fill, .padding = .xy(10, 6), .gap = 6, .align_items = .center, .background = th.warning.alpha(0.14) });
-            ui.icon(c, "exclamationmark.triangle", .{ .size = 12, .color = th.warning });
+            ui.icon(c, "exclamationmark.triangle", .{ .size = 13, .frame = 18, .color = th.warning });
             ui.text(c, "FTP isn't encrypted: your password and files travel in the clear. Use SFTP where the server has it.", .{ .size = 12 });
             ui.end(c);
         } else if (t.kind == .seaweedfs) {
@@ -309,8 +316,6 @@ pub const FilesTab = struct {
             }
         } else {
             ui.row(c, .{ .width = .fill, .padding = .xy(10, 6), .gap = 8, .align_items = .center });
-            ui.text(c, "Transfer with", .{ .size = 12, .color = th.muted });
-            _ = ui.segmented(c, &.{ "SFTP", "SCP" }, &t.method);
             ui.spacer(c);
             const known = t.term_dir.items.len > 0;
             if (ui.checkbox(c, "Follow terminal", &t.follow) and t.follow) t.goTerminalFolder();
@@ -365,7 +370,7 @@ pub const FilesTab = struct {
         ui.text(c, "Transfers", .{ .size = 12, .weight = .semibold });
         ui.spacer(c);
         var clear = false;
-        if (ui.button(c, "Clear Finished", .{ .size = 11, .variant = .ghost }).clicked) clear = true;
+        if (ui.button(c, "Clear Finished", .{ .size = 12, .variant = .ghost }).clicked) clear = true;
         ui.end(c);
         const now = std.Io.Timestamp.now(t.io, .awake).toMilliseconds();
         ui.scroll(c, .{ .width = .fill, .max_height = 130, .padding = .{ .left = 10, .right = 10, .bottom = 6 }, .gap = 4 });
@@ -404,10 +409,15 @@ pub const FilesTab = struct {
         const state = it.state.load(.acquire);
         const done = it.done.load(.monotonic);
         const total = it.total.load(.monotonic);
-        ui.row(c, .{ .width = .fill, .gap = 8, .align_items = .center, .height = .{ .px = 22 } });
+        ui.row(c, .{ .width = .fill, .gap = 8, .align_items = .center, .height = .{ .px = 26 } });
         defer ui.end(c);
-        ui.icon(c, if (it.direction == .up) "arrow.right" else "chevron.left", .{ .size = 11, .color = th.muted });
-        ui.badge(c, @tagName(it.method), th.accent);
+        ui.icon(c, if (it.direction == .up) "upload" else "download", .{ .size = 13, .frame = 18, .color = th.muted });
+        ui.badge(c, switch (it.method) {
+            .sftp => "SFTP",
+            .scp => "SCP",
+            .ftp => "FTP",
+            .seaweedfs => "SeaweedFS",
+        }, th.accentInk());
         ui.column(c, .{ .width = .{ .px = 220 }, .clip = true });
         ui.text(c, it.name, .{ .size = 12 });
         ui.end(c);
@@ -425,10 +435,10 @@ pub const FilesTab = struct {
             .done => {
                 const skipped = it.skipped_count.load(.monotonic);
                 if (skipped > 0) {
-                    ui.icon(c, "exclamationmark.triangle", .{ .size = 11, .color = th.warning });
+                    ui.icon(c, "exclamationmark.triangle", .{ .size = 13, .frame = 18, .color = th.warning });
                     ui.text(c, c.print("{s}, {d} left out", .{ format.size(a, done), skipped }), .{ .size = 11, .color = th.warning });
                 } else {
-                    ui.icon(c, "checkmark", .{ .size = 11, .color = th.success });
+                    ui.icon(c, "checkmark", .{ .size = 13, .frame = 18, .color = th.success });
                     ui.text(c, c.print("{s}, {s}/s", .{ format.size(a, done), format.size(a, @intFromFloat(it.speed(now))) }), .{ .size = 11, .color = th.muted });
                 }
             },
@@ -437,7 +447,7 @@ pub const FilesTab = struct {
         }
         ui.spacer(c);
         if (state == .queued or state == .running) {
-            if (ui.button(c, "", .{ .icon = "xmark", .size = 9, .variant = .ghost }).clicked) it.cancel.store(true, .release);
+            if (widgets.iconButton(c, "xmark", "Cancel", .{ .side = 24 }).clicked) it.cancel.store(true, .release);
         }
     }
 };

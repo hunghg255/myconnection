@@ -146,7 +146,7 @@ pub const HostForm = struct {
         }
         if (f.protocol == 1) {
             ui.row(c, .{ .width = .fill, .gap = 6, .align_items = .center });
-            ui.icon(c, "exclamationmark.triangle", .{ .size = 12, .color = th.warning });
+            ui.icon(c, "exclamationmark.triangle", .{ .size = 13, .frame = 18, .color = th.warning });
             ui.text(c, "FTP sends your password and files unencrypted.", .{ .size = 11, .color = th.warning, .wrap = true });
             ui.end(c);
         } else if (f.protocol == seaweedfs) {

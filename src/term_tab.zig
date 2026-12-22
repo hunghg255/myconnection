@@ -1,6 +1,6 @@
 //! A terminal on an SSH channel: the plugin's emulator with no program of its
 //! own, fed from the channel by one thread, and typed into it by another. The
-//! main thread never waits on the network.
+//! main thread never waits on the network. A connection may have several.
 const std = @import("std");
 const myzig = @import("myzig");
 const ui = myzig.ui;
@@ -62,14 +62,22 @@ pub var broadcast: Broadcast = .{};
 pub const TermTab = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
+    /// Tells its boxes from another terminal's.
+    id: u64,
     term: *terminal.Terminal,
     ch: *ssh.Channel,
     reader: ?std.Thread = null,
     writer: ?std.Thread = null,
+    /// Stops it on the network's time, after `beginClose`.
+    closer: ?std.Thread = null,
+    /// The closer's work is done: all that's left is `destroy`.
+    stopped: std.atomic.Value(bool) = .init(false),
     /// The shell ended, or the connection did.
     ended: std.atomic.Value(bool) = .init(false),
     /// It ended because the connection did, not the shell.
     lost: std.atomic.Value(bool) = .init(false),
+    /// What the shell titled itself. Main thread.
+    title: ?[]u8 = null,
     /// The size last told to the server, and one to tell, under `term.qlock`.
     sent_size: [4]u16 = .{ 80, 24, 8, 16 },
     resize: ?[4]u16 = null,
@@ -93,7 +101,7 @@ pub const TermTab = struct {
     }
 
     /// A terminal on `ch`, which it now owns. Main thread.
-    pub fn create(gpa: std.mem.Allocator, io: std.Io, ch: *ssh.Channel, banner: []const u8) !*TermTab {
+    pub fn create(gpa: std.mem.Allocator, io: std.Io, id: u64, ch: *ssh.Channel, banner: []const u8) !*TermTab {
         const colors = settings.terminalColors(0);
         const term = try terminal.Terminal.create(gpa, io, .{
             .no_program = true,
@@ -103,7 +111,7 @@ pub const TermTab = struct {
         errdefer term.destroy();
         const self = try gpa.create(TermTab);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .io = io, .term = term, .ch = ch };
+        self.* = .{ .gpa = gpa, .io = io, .id = id, .term = term, .ch = ch };
         if (banner.len > 0) term.feed(banner);
         self.reader = try std.Thread.spawn(.{ .stack_size = threads.stack(256 << 10) }, readLoop, .{self});
         self.writer = try std.Thread.spawn(.{ .stack_size = threads.stack(128 << 10) }, writeLoop, .{self});
@@ -121,11 +129,10 @@ pub const TermTab = struct {
         self.term.view_state.dark = null; // has the view apply them again
     }
 
-    /// Ends and frees it. The connection must have been shut down, or the
-    /// threads wait on it.
-    pub fn destroy(self: *TermTab) void {
-        broadcast.drop(self.io, self);
-        self.ch.shutdownRead();
+    /// Ends its threads and its channel. Blocks until the server closed the
+    /// channel or the connection ended, which may take long: not the main thread.
+    fn stop(self: *TermTab) void {
+        self.ch.interrupt();
         const t = self.term;
         t.qlock.lockUncancelable(t.io);
         t.closing = true;
@@ -134,9 +141,35 @@ pub const TermTab = struct {
         if (self.reader) |th| th.join();
         if (self.writer) |th| th.join();
         self.ch.close();
-        t.destroy();
+    }
+
+    fn closeTask(self: *TermTab) void {
+        self.stop();
+        self.stopped.store(true, .release);
+        wake.post();
+    }
+
+    /// Stops it in the background, the connection going on. When `closed` says
+    /// so, `destroy` won't wait. Again if it couldn't start. Main thread.
+    pub fn beginClose(self: *TermTab) void {
+        broadcast.drop(self.io, self);
+        if (self.closer != null) return;
+        self.closer = std.Thread.spawn(.{ .stack_size = threads.stack(128 << 10) }, closeTask, .{self}) catch null;
+    }
+
+    pub fn closed(self: *const TermTab) bool {
+        return self.stopped.load(.acquire);
+    }
+
+    /// Ends and frees it. Unless it's `closed`, this waits on the network: shut
+    /// the connection down first. Main thread.
+    pub fn destroy(self: *TermTab) void {
+        broadcast.drop(self.io, self);
+        if (self.closer) |th| th.join() else self.stop();
+        self.term.destroy();
         self.search.deinit(self.gpa);
         if (self.log) |l| l.destroy();
+        if (self.title) |t| self.gpa.free(t);
         self.gpa.destroy(self);
     }
 
@@ -155,7 +188,7 @@ pub const TermTab = struct {
             wake.post();
         }
         self.ended.store(true, .release);
-        self.term.feed("\r\n\x1b[0;2m[Disconnected]\x1b[0m\r\n");
+        self.term.feed(if (self.ch.conn.alive()) "\r\n\x1b[0;2m[Shell ended]\x1b[0m\r\n" else "\r\n\x1b[0;2m[Disconnected]\x1b[0m\r\n");
         wake.post();
     }
 
@@ -196,6 +229,7 @@ pub const TermTab = struct {
 
     /// With `autofocus`, it takes the keyboard when nothing has it.
     pub fn viewWith(self: *TermTab, c: *ui.Context, autofocus: bool) void {
+        c.keyed(self.id);
         ui.column(c, .{ .width = .fill, .height = .fill, .grow = 1, .clip = true });
         defer ui.end(c);
         const searching = self.search.open;
@@ -267,15 +301,17 @@ pub const TermTab = struct {
         return buf[0..dir.len];
     }
 
-    /// What the shell titled itself, if that changed. In `gpa`.
-    pub fn takeTitle(self: *TermTab) ?[]u8 {
+    /// Takes what the shell titled itself, if that changed. Main thread.
+    pub fn pollTitle(self: *TermTab) void {
         const t = self.term;
         t.lock.lockUncancelable(t.io);
         const changed = t.title_changed;
         t.title_changed = false;
         t.lock.unlock(t.io);
-        if (!changed) return null;
-        return t.title(self.gpa) catch null;
+        if (!changed) return;
+        const title = t.title(self.gpa) catch return;
+        if (self.title) |old| self.gpa.free(old);
+        self.title = title;
     }
 };
 

@@ -348,7 +348,7 @@ pub const Conn = struct {
     /// in the socket returns; from then on they're gone.
     fn stopTasks(c: *Conn) void {
         // A channel's reads wait uncancelably: they end when it stops.
-        if (c.via) |*v| v.ch.shutdownRead();
+        if (c.via) |*v| v.ch.interrupt();
         if (c.reader) |*f| f.cancel(c.io);
         if (c.writer) |*f| f.cancel(c.io);
         c.reader = null;

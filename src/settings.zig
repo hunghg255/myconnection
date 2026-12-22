@@ -35,7 +35,6 @@ pub fn applyTheme(store: *const Store, c: *ui.Context) void {
         .light => ui.themes.apply(c, ui.Theme.light),
         .dark => ui.themes.apply(c, ui.Theme.dark_theme),
     }
-    if (store.prefs.accent == .blue) return; // the theme's own
     ui.themes.apply(c, ui.themes.withAccent(c.theme, accentColor(store.prefs.accent)));
 }
 

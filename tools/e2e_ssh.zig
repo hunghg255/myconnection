@@ -130,6 +130,10 @@ pub fn main(init: std.process.Init) !void {
     try keyLogin(x);
     try agentLogin(x, init.environ_map.get("SSH_AUTH_SOCK"));
     try shell(x);
+    try severalShells(x);
+    try interruptWrite(x);
+    try interruptRead(x);
+    try sessionLimit(x);
     try bigOutput(x, 2222, "plain");
     try bigOutput(x, 2331, "server rekeys each 1 MB");
     try clientRekey(x);
@@ -274,6 +278,176 @@ fn shell(x: Ctx) !void {
     const status = ch.waitExit();
     if (status != 7) return error.WrongExitStatus;
     say("ok   shell: PTY, resize, input, exit status {d}", .{status.?});
+}
+
+fn openShell(conn: *Conn) !*ssh.Channel {
+    const ch = try conn.openSession();
+    errdefer ch.close();
+    try ch.requestPty("xterm-256color", 80, 24, 640, 384);
+    try ch.requestShell();
+    return ch;
+}
+
+/// Reads until `want` shows up in the output. A channel that ends first fails.
+fn expectOutput(gpa: std.mem.Allocator, ch: *ssh.Channel, want: []const u8) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var buf: [4096]u8 = undefined;
+    while (std.mem.indexOf(u8, out.items, want) == null) {
+        const n = try ch.read(&buf);
+        if (n == 0) {
+            say("wanted {s}, got: {s}", .{ want, out.items });
+            return error.WrongShellOutput;
+        }
+        try out.appendSlice(gpa, buf[0..n]);
+    }
+}
+
+/// Terminals on one connection: each its own shell, and closing one, the way
+/// the app does with the connection going on, leaves the others working.
+fn severalShells(x: Ctx) !void {
+    const conn = try connect(x, 2222);
+    defer conn.destroy();
+    var shells: [3]*ssh.Channel = undefined;
+    for (&shells, 0..) |*s, i| {
+        errdefer for (shells[0..i]) |o| o.close();
+        s.* = try openShell(conn);
+    }
+    defer shells[0].close();
+    defer shells[2].close();
+    var closed = false;
+    defer if (!closed) shells[1].close();
+
+    // The shell's own PIDs: `$$` differs only if the shells are separate. The
+    // sums keep the typed command, which the PTY echoes, from matching.
+    for (shells, 0..) |s, i| {
+        var line: [64]u8 = undefined;
+        try s.write(try std.fmt.bufPrint(&line, "echo shell-$((100+{d}))-$$\n", .{i}));
+    }
+    var seen: [3][64]u8 = undefined;
+    var lens: [3]usize = undefined;
+    for (shells, 0..) |s, i| {
+        var want: [32]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&want, "shell-{d}-", .{100 + i});
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(x.gpa);
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const at = std.mem.indexOf(u8, out.items, prefix);
+            if (at != null and std.mem.indexOfScalarPos(u8, out.items, at.?, '\r') != null) break;
+            const n = try s.read(&buf);
+            if (n == 0) return error.WrongShellOutput;
+            try out.appendSlice(x.gpa, buf[0..n]);
+        }
+        const start = std.mem.indexOf(u8, out.items, prefix).? + prefix.len;
+        const end = std.mem.indexOfScalarPos(u8, out.items, start, '\r').?;
+        lens[i] = end - start;
+        @memcpy(seen[i][0..lens[i]], out.items[start..end]);
+    }
+    const a = seen[0][0..lens[0]];
+    const b = seen[1][0..lens[1]];
+    const c = seen[2][0..lens[2]];
+    if (std.mem.eql(u8, a, b) or std.mem.eql(u8, b, c) or std.mem.eql(u8, a, c)) return error.SameShell;
+
+    shells[1].interrupt();
+    shells[1].close();
+    closed = true;
+    try shells[0].write("echo first-$((1+1))\n");
+    try expectOutput(x.gpa, shells[0], "first-2");
+    try shells[2].write("echo third-$((1+2))\n");
+    try expectOutput(x.gpa, shells[2], "third-3");
+    if (!conn.alive()) return error.ConnectionDied;
+    try expectEcho(x, conn);
+    say("ok   three shells on one connection (PIDs {s}, {s}, {s}); closing one leaves the rest", .{ a, b, c });
+}
+
+fn writeUntilStopped(ch: *ssh.Channel, data: []const u8, result: *?anyerror, done: *std.atomic.Value(bool)) void {
+    if (ch.write(data)) |_| {
+        result.* = null;
+    } else |err| result.* = err;
+    done.store(true, .release);
+}
+
+/// Closing a terminal whose program doesn't read what's typed: `write` is
+/// waiting for the server's window, and `interrupt` must get it out.
+fn interruptWrite(x: Ctx) !void {
+    const conn = try connect(x, 2222);
+    defer conn.destroy();
+    const ch = try openShell(conn);
+    defer ch.close();
+    try ch.write("exec sleep 600\n");
+    const data = try x.gpa.alloc(u8, 64 << 20);
+    defer x.gpa.free(data);
+    @memset(data, 'x');
+    var result: ?anyerror = null;
+    var done: std.atomic.Value(bool) = .init(false);
+    const th = try std.Thread.spawn(.{ .stack_size = 256 << 10 }, writeUntilStopped, .{ ch, data, &result, &done });
+    // Until the window has run out: nothing's reading at the far end.
+    try x.io.sleep(.fromSeconds(2), .awake);
+    if (done.load(.acquire)) {
+        th.join();
+        return error.WriteDidNotBlock;
+    }
+    ch.interrupt();
+    th.join();
+    if (result == null) return error.WriteDidNotStop;
+    try expectEcho(x, conn);
+    say("ok   a write stuck on the window comes back from interrupt: {s}", .{@errorName(result.?)});
+}
+
+fn readUntilZero(ch: *ssh.Channel, done: *std.atomic.Value(bool)) void {
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = ch.read(&buf) catch break;
+        if (n == 0) break;
+    }
+    done.store(true, .release);
+}
+
+/// Closing a terminal in which a program keeps printing: there's always more
+/// to read, and `read` must stop all the same.
+fn interruptRead(x: Ctx) !void {
+    const conn = try connect(x, 2222);
+    defer conn.destroy();
+    const ch = try openShell(conn);
+    defer ch.close();
+    try ch.write("yes\n");
+    var done: std.atomic.Value(bool) = .init(false);
+    const th = try std.Thread.spawn(.{ .stack_size = 256 << 10 }, readUntilZero, .{ ch, &done });
+    try x.io.sleep(.fromSeconds(1), .awake);
+    if (done.load(.acquire)) {
+        th.join();
+        return error.ReadEnded;
+    }
+    ch.interrupt();
+    th.join();
+    try expectEcho(x, conn);
+    say("ok   a read of endless output comes back from interrupt", .{});
+}
+
+/// More sessions than the server allows: refused, with the connection and the
+/// sessions there are unharmed, and room again after closing one.
+fn sessionLimit(x: Ctx) !void {
+    const conn = try connect(x, 2222);
+    defer conn.destroy();
+    var shells: std.ArrayList(*ssh.Channel) = .empty;
+    defer {
+        for (shells.items) |ch| ch.close();
+        shells.deinit(x.gpa);
+    }
+    const refused = while (shells.items.len < 64) {
+        const ch = openShell(conn) catch |err| break err;
+        try shells.append(x.gpa, ch);
+    } else return error.NoLimit;
+    if (refused != error.ChannelOpenFailed) return refused;
+    if (!conn.alive()) return error.ConnectionDied;
+    const first = shells.items[0];
+    try first.write("echo still-$((2+3))\n");
+    try expectOutput(x.gpa, first, "still-5");
+    const count = shells.items.len;
+    shells.pop().?.close();
+    try shells.append(x.gpa, try openShell(conn));
+    say("ok   the server's limit of {d} sessions is a refusal, and room comes back", .{count});
 }
 
 /// More than the window at once, hashed at both ends; the server's hash comes

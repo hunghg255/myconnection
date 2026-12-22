@@ -1,5 +1,5 @@
 //! One open connection, a tab of the window: connecting in a thread, asking the
-//! user about a host key, then its terminal and its files. Threads write under
+//! user about a host key, then its terminals and its files. Threads write under
 //! `lock` and wake the window; `poll`, each frame on the main thread, acts on
 //! what they wrote.
 const std = @import("std");
@@ -18,6 +18,7 @@ const MonitorTab = @import("monitor_tab.zig").MonitorTab;
 const Tunnel = @import("tunnel.zig").Tunnel;
 const wake = @import("wake.zig");
 const keys = @import("keys.zig");
+const threads = @import("threads.zig");
 const Io = std.Io;
 
 pub const Phase = enum { connecting, ready, failed };
@@ -151,7 +152,6 @@ pub const Session = struct {
     wants_password: bool = false,
     /// It stopped only to ask for the key's passphrase: not a failure.
     wants_passphrase: bool = false,
-    title: ?[]u8 = null,
 
     thread: ?std.Thread = null,
     lock: Io.Mutex = .init,
@@ -160,8 +160,8 @@ pub const Session = struct {
     thread_done: bool = false,
     thread_err: ?anyerror = null,
     conn: ?*ssh.Conn = null,
-    /// The shell's channel, until a terminal takes it.
-    shell: ?*ssh.Channel = null,
+    /// Shells' channels, until terminals take them.
+    shells: std.ArrayList(*ssh.Channel) = .empty,
     prompt: ?KeyPrompt = null,
     answer: ?bool = null,
     /// A server's questions, and the user's answers (null: gave up), under
@@ -187,7 +187,24 @@ pub const Session = struct {
     /// Left out of the grid's broadcast.
     broadcast_skip: bool = false,
 
-    term: ?*TermTab = null,
+    /// Opens the shells asked for after connecting. `opener_running`,
+    /// `shells_wanted` and `open_err` are under `lock`.
+    opener: ?std.Thread = null,
+    opener_running: bool = false,
+    shells_wanted: usize = 0,
+    open_err: ?anyerror = null,
+
+    terms: std.ArrayList(*TermTab) = .empty,
+    active_term: usize = 0,
+    /// The terminal whose tab was last scrolled into view, by its id.
+    revealed_term: u64 = 0,
+    next_term: u64 = 1,
+    /// Terminals the user closed, until their channels have ended.
+    closing_terms: std.ArrayList(*TermTab) = .empty,
+    /// How many shells connecting opens: as many as a reconnect found.
+    restore_terms: usize = 1,
+    /// The server's banner shows once per connection.
+    banner_shown: bool = false,
     files_tab: ?*FilesTab = null,
     monitor: ?*MonitorTab = null,
     /// Port forwards running on this connection, one per rule at most.
@@ -263,8 +280,10 @@ pub const Session = struct {
         if (s.conn) |c| c.shutdown();
         if (s.jump_conn) |c| c.shutdown();
         if (s.thread) |t| t.join();
-        if (s.term) |t| t.destroy();
-        if (s.shell) |ch| ch.close();
+        s.dropTerminals();
+        s.terms.deinit(s.gpa);
+        s.closing_terms.deinit(s.gpa);
+        s.shells.deinit(s.gpa);
         if (s.files_tab) |f| f.destroy();
         if (s.monitor) |m| m.destroy();
         s.stopTunnels();
@@ -282,8 +301,23 @@ pub const Session = struct {
         s.gpa.free(s.user);
         s.gpa.free(s.start_dir);
         s.gpa.free(s.key_path);
-        if (s.title) |t| s.gpa.free(t);
         s.gpa.destroy(s);
+    }
+
+    /// Ends every terminal and shell. The connection must have been shut down,
+    /// or this waits on it.
+    fn dropTerminals(s: *Session) void {
+        if (s.opener) |t| t.join();
+        s.opener = null;
+        s.opener_running = false;
+        s.shells_wanted = 0;
+        s.open_err = null;
+        for (s.terms.items) |t| t.destroy();
+        s.terms.clearRetainingCapacity();
+        for (s.closing_terms.items) |t| t.destroy();
+        s.closing_terms.clearRetainingCapacity();
+        for (s.shells.items) |ch| ch.close();
+        s.shells.clearRetainingCapacity();
     }
 
     /// Connects again, with this password when given: the user asked.
@@ -302,10 +336,16 @@ pub const Session = struct {
     pub fn lost(s: *Session) bool {
         if (s.protocol != .ssh) return false;
         return switch (s.phase) {
-            .ready => if (s.term) |t| t.lost.load(.acquire) else false,
+            .ready => s.connectionLost(),
             .failed => s.retrying and retryable(s.last_err),
             .connecting => false,
         };
+    }
+
+    /// A terminal saw the connection drop, or it did with none open.
+    fn connectionLost(s: *Session) bool {
+        for (s.terms.items) |t| if (t.lost.load(.acquire)) return true;
+        return s.disconnected();
     }
 
     /// Seconds before try `n` (from 0): doubling, up to half a minute.
@@ -329,7 +369,7 @@ pub const Session = struct {
     /// frame with its clock. The seconds until the next try (0: it's due,
     /// call `retryNow`), or null when none is coming. Main thread.
     pub fn autoReconnect(s: *Session, now: f64, enabled: bool) ?f64 {
-        if (s.phase == .ready and !s.ended()) {
+        if (s.phase == .ready and !s.connectionLost()) {
             // Back: the next drop starts over.
             s.retries = 0;
             s.retrying = false;
@@ -367,10 +407,10 @@ pub const Session = struct {
         if (s.jump_conn) |c| c.shutdown();
         if (s.thread) |t| t.join();
         s.thread = null;
-        if (s.term) |t| t.destroy();
-        s.term = null;
-        if (s.shell) |ch| ch.close();
-        s.shell = null;
+        // None after a failed try: the count from before it still holds.
+        if (s.terms.items.len > 0) s.restore_terms = s.terms.items.len;
+        s.dropTerminals();
+        s.banner_shown = false;
         if (s.files_tab) |f| f.destroy();
         s.files_tab = null;
         if (s.monitor) |m| m.destroy();
@@ -393,19 +433,28 @@ pub const Session = struct {
     fn connectLoop(s: *Session) void {
         var conn: ?*ssh.Conn = null;
         var jump_conn: ?*ssh.Conn = null;
-        var shell: ?*ssh.Channel = null;
-        const result = s.connectOnce(&conn, &jump_conn, &shell);
+        const result = s.connectOnce(&conn, &jump_conn);
         s.lock.lockUncancelable(s.io);
         s.thread_done = true;
         s.conn = conn;
         s.jump_conn = jump_conn;
-        s.shell = shell;
         if (result) |_| {} else |err| s.thread_err = err;
         s.lock.unlock(s.io);
         wake.post();
     }
 
-    fn connectOnce(s: *Session, out: *?*ssh.Conn, jump_out: *?*ssh.Conn, shell: *?*ssh.Channel) !void {
+    /// Hands a new shell to the main thread. Closes it if there's no room.
+    fn keepShell(s: *Session, ch: *ssh.Channel) !void {
+        s.lock.lockUncancelable(s.io);
+        const kept = s.shells.append(s.gpa, ch);
+        s.lock.unlock(s.io);
+        kept catch |err| {
+            ch.close();
+            return err;
+        };
+    }
+
+    fn connectOnce(s: *Session, out: *?*ssh.Conn, jump_out: *?*ssh.Conn) !void {
         switch (s.protocol) {
             .ssh => {
                 // The terminal's emulator, downloaded once on first use.
@@ -421,7 +470,12 @@ pub const Session = struct {
                 }
                 var target: Login = .{ .name = s.name, .address = s.address, .host = s.host, .port = s.port, .user = s.user, .password = s.password, .auth = s.auth, .key_path = s.key_path, .otp = s.otp };
                 out.* = try s.login(&target, via);
-                shell.* = try TermTab.openShell(out.*.?);
+                try s.keepShell(try TermTab.openShell(out.*.?));
+                // One is enough to go on with, if the server refuses the rest.
+                for (1..s.restore_terms) |_| {
+                    const ch = TermTab.openShell(out.*.?) catch break;
+                    s.keepShell(ch) catch break;
+                }
             },
             .ftp => {
                 // A login to find out now, not at the first listing.
@@ -635,11 +689,16 @@ pub const Session = struct {
             s.begin() catch |e| s.fail(e);
             return;
         }
-        if (s.term) |t| if (t.takeTitle()) |title| {
-            if (s.title) |old| s.gpa.free(old);
-            s.title = title;
+        if (s.phase != .ready) return;
+        const before = s.terms.items.len;
+        s.adoptShells() catch |e| {
+            s.lock.lockUncancelable(s.io);
+            s.open_err = e;
+            s.lock.unlock(s.io);
         };
-        if (s.term) |t| if (s.files_tab) |f| {
+        if (s.terms.items.len > before) s.showTerminal(s.terms.items.len - 1);
+        for (s.terms.items) |t| t.pollTitle();
+        if (s.activeTerminal()) |t| if (s.files_tab) |f| {
             var buf: [1024]u8 = undefined;
             if (t.folder(&buf)) |dir| f.noteTerminalFolder(dir);
             if (f.takeCd()) |dir| {
@@ -653,6 +712,123 @@ pub const Session = struct {
                 s.want_focus = true;
             }
         };
+        var i: usize = 0;
+        while (i < s.closing_terms.items.len) {
+            const t = s.closing_terms.items[i];
+            t.beginClose();
+            if (t.closed()) {
+                _ = s.closing_terms.orderedRemove(i);
+                t.destroy();
+            } else i += 1;
+        }
+    }
+
+    /// Terminals on the shells that are ready. Main thread.
+    fn adoptShells(s: *Session) !void {
+        while (true) {
+            s.lock.lockUncancelable(s.io);
+            const next = if (s.shells.items.len > 0) s.shells.orderedRemove(0) else null;
+            s.lock.unlock(s.io);
+            const ch = next orelse return;
+            // Only out of memory fails here, and closing waits for just a reply.
+            errdefer ch.close();
+            try s.terms.ensureUnusedCapacity(s.gpa, 1);
+            const banner = if (s.banner_shown) "" else s.conn.?.banner.items;
+            const t = try TermTab.create(s.gpa, s.io, s.next_term, ch, banner);
+            s.next_term += 1;
+            s.banner_shown = true;
+            s.terms.appendAssumeCapacity(t);
+        }
+    }
+
+    /// Another shell on this connection, without logging in again: it shows
+    /// when the server has opened it. Main thread.
+    pub fn addTerminal(s: *Session) void {
+        if (s.protocol != .ssh or s.phase != .ready or s.disconnected()) return;
+        s.mode = .terminal;
+        s.lock.lockUncancelable(s.io);
+        s.shells_wanted += 1;
+        const start = !s.opener_running;
+        if (start) s.opener_running = true;
+        s.lock.unlock(s.io);
+        if (!start) return;
+        // The one before has said it's done, and is on its way out.
+        if (s.opener) |t| t.join();
+        s.opener = std.Thread.spawn(.{ .stack_size = threads.stack(256 << 10) }, openLoop, .{ s, s.conn.? }) catch |err| {
+            s.opener = null;
+            s.lock.lockUncancelable(s.io);
+            s.opener_running = false;
+            s.shells_wanted = 0;
+            s.open_err = err;
+            s.lock.unlock(s.io);
+            return;
+        };
+    }
+
+    fn openLoop(s: *Session, conn: *ssh.Conn) void {
+        while (true) {
+            s.lock.lockUncancelable(s.io);
+            if (s.shells_wanted == 0) {
+                s.opener_running = false;
+                s.lock.unlock(s.io);
+                return;
+            }
+            s.shells_wanted -= 1;
+            s.lock.unlock(s.io);
+            const result = if (TermTab.openShell(conn)) |ch| s.keepShell(ch) else |err| err;
+            if (result) |_| {} else |err| {
+                s.lock.lockUncancelable(s.io);
+                s.open_err = err;
+                s.shells_wanted = 0;
+                s.lock.unlock(s.io);
+            }
+            wake.post();
+        }
+    }
+
+    /// Whether shells are on their way. Main thread.
+    pub fn openingTerminal(s: *Session) bool {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        return s.opener_running;
+    }
+
+    /// Why the last shell asked for didn't open, once. Main thread.
+    pub fn takeOpenFailure(s: *Session) ?[]const u8 {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        const err = s.open_err orelse return null;
+        s.open_err = null;
+        if (err == error.ChannelOpenFailed) return "This server's session limit is reached (sshd MaxSessions).";
+        return link_mod.describe(err);
+    }
+
+    pub fn activeTerminal(s: *const Session) ?*TermTab {
+        if (s.terms.items.len == 0) return null;
+        return s.terms.items[@min(s.active_term, s.terms.items.len - 1)];
+    }
+
+    pub fn showTerminal(s: *Session, i: usize) void {
+        s.active_term = i;
+        s.want_focus = true;
+    }
+
+    /// The next terminal, or by `-1` the one before. Main thread.
+    pub fn cycleTerminal(s: *Session, by: isize) void {
+        const n: isize = @intCast(s.terms.items.len);
+        if (n < 2 or s.mode != .terminal) return;
+        s.showTerminal(@intCast(@mod(@as(isize, @intCast(s.active_term)) + by, n)));
+    }
+
+    /// Ends one terminal in the background; the connection, the others and the
+    /// files go on. Main thread.
+    pub fn closeTerminal(s: *Session, i: usize) void {
+        s.closing_terms.ensureUnusedCapacity(s.gpa, 1) catch return;
+        const t = s.terms.orderedRemove(i);
+        s.closing_terms.appendAssumeCapacity(t);
+        t.beginClose();
+        if (i < s.active_term) s.active_term -= 1;
+        s.showTerminal(@min(s.active_term, s.terms.items.len -| 1));
     }
 
     fn fail(s: *Session, err: anyerror) void {
@@ -674,14 +850,12 @@ pub const Session = struct {
             .seaweedfs => .{ .seaweedfs = .{ .host = s.host, .port = s.port, .user = s.user, .password = s.password } },
         };
         if (s.protocol == .ssh) {
-            const ch = s.shell.?;
-            s.term = try TermTab.create(s.gpa, s.io, ch, s.conn.?.banner.items);
-            s.shell = null;
+            try s.adoptShells();
             s.monitor = try MonitorTab.create(s.gpa, s.io, s.conn.?);
         }
         s.files_tab = try FilesTab.create(s.gpa, s.io, link, s.start_dir);
         s.phase = .ready;
-        s.want_focus = true;
+        s.showTerminal(@min(s.active_term, s.terms.items.len -| 1));
     }
 
     fn stopTunnels(s: *Session) void {
@@ -736,9 +910,15 @@ pub const Session = struct {
         return n;
     }
 
-    /// The shell or the connection ended, while the tab stays open.
+    /// The connection ended, or a terminal saw it drop, while the tab stays
+    /// open. A shell that ended alone leaves the connection going.
     pub fn ended(s: *Session) bool {
-        if (s.term) |t| return t.ended.load(.acquire);
+        return s.connectionLost();
+    }
+
+    /// The connection ended, while the tab stays open.
+    pub fn disconnected(s: *Session) bool {
+        if (s.conn) |c| return !c.alive();
         return false;
     }
 

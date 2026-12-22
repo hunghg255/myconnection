@@ -59,7 +59,7 @@ App desktop native để quản lý và kết nối VPS, viết bằng Zig trên
   host sang chế độ Key file.
 - **Terminal SSH:** màu, phím, chuột, cuộn lại, đổi kích thước và chương trình
   toàn màn hình như `vim`, `htop` (dùng libghostty-vt của plugin `terminal`).
-  Mỗi host có thể mở nhiều phiên.
+  Mỗi kết nối mở được nhiều terminal mà không phải đăng nhập lại.
 - **File:** hai cột máy tính / server, truyền qua **SFTP**, **SCP** hoặc **FTP**,
   cả file lẫn thư mục, có hàng đợi, tiến độ, tốc độ và nút huỷ. Kéo file từ
   Explorer thả vào cửa sổ để upload.
@@ -122,27 +122,32 @@ lần đó cần có mạng.
    Từ đó về sau chỉ cần bấm vào host.
 3. Tab **Terminal** là shell, tab **Files** là truyền file. Chọn file (Ctrl/Shift
    để chọn nhiều) rồi bấm **Upload** / **Download**, hoặc nhấp đúp vào file.
-4. Chuột phải vào host hoặc file để có thêm lệnh. `Ctrl+Shift+W` đóng tab.
-5. **SeaweedFS:** ở **New Host** chọn **SeaweedFS**, nhập địa chỉ filer (thêm
+4. Nút **+** cạnh `Terminal | Files` (hoặc `Ctrl+Shift+T`) mở thêm terminal trên
+   cùng kết nối, `Ctrl+Tab` chuyển qua lại. OpenSSH mặc định cho tối đa 10 phiên
+   trên một kết nối (`MaxSessions`), tính cả các luồng của tab Files. Cần một kết
+   nối riêng thì chuột phải vào host, chọn **New Session**.
+5. Chuột phải vào host hoặc file để có thêm lệnh. `Ctrl+Shift+W` đóng terminal
+   đang xem, hoặc đóng cả tab nếu đó là terminal cuối cùng hoặc đang ở tab Files.
+6. **SeaweedFS:** ở **New Host** chọn **SeaweedFS**, nhập địa chỉ filer (thêm
    `https://` phía trước nếu filer chạy sau HTTPS) và cổng, mặc định 8888. User và
    password để trống nếu filer không bật xác thực. Nếu filer bật
    `jwt.filer_signing` thì dán JWT vào ô password và để trống user. Nếu filer
    nằm sau reverse proxy có Basic auth thì nhập user và password của proxy.
    Host SeaweedFS mở thẳng tab **Files**, không có terminal.
-6. Tab **Monitor** (host SSH) hiện tài nguyên của server. Cần server Linux có
+7. Tab **Monitor** (host SSH) hiện tài nguyên của server. Cần server Linux có
    `/proc`; số liệu cập nhật mỗi 2 giây, dừng khi đóng tab.
-7. Tab **Tunnels** (host SSH): **Add Tunnel**, chọn Local / Remote / Dynamic,
+8. Tab **Tunnels** (host SSH): **Add Tunnel**, chọn Local / Remote / Dynamic,
    cổng nghe và đích. Mặc định chỉ nghe trên `127.0.0.1` (Remote: `localhost`
    của server). Tunnel chạy trên kết nối của tab đó và dừng khi đóng tab. Tick
    **Start when the host connects** để rule tự chạy ở tab đầu tiên của host.
-8. `Ctrl+Shift+P` mở command palette; `Ctrl+1`…`Ctrl+9` chuyển tab.
-9. **Snippets** trên thanh terminal: thêm lệnh (tên + lệnh), bấm để gõ lệnh đó
+9. `Ctrl+Shift+P` mở command palette; `Ctrl+1`…`Ctrl+9` chuyển tab.
+10. **Snippets** trên thanh terminal: thêm lệnh (tên + lệnh), bấm để gõ lệnh đó
    kèm Enter vào shell.
-10. **Import from SSH Config** (ở màn hình trống hoặc trong palette) thêm các host
+11. **Import from SSH Config** (ở màn hình trống hoặc trong palette) thêm các host
    chưa có từ `~/.ssh/config` vào nhóm "SSH config". Host có `IdentityFile`
    đăng nhập bằng key đó, host có `ProxyJump` đi qua jump host đó; các host
    khác hỏi password ở lần kết nối đầu. Form host có thêm **Tags** và **Label color**.
-11. Nút hình tròn nửa đen nửa trắng cạnh **New Host** (hoặc `Ctrl+,`) mở **Settings**:
+12. Nút bánh răng cạnh **New Host** (hoặc `Ctrl+,`) mở **Settings**:
    sáng/tối, màu nhấn và bảng màu terminal. Chọn là áp dụng ngay và được lưu lại.
 
 Danh sách host nằm ở `%APPDATA%\myconnection\hosts.json`.

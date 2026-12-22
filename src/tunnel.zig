@@ -121,7 +121,7 @@ pub const Tunnel = struct {
         // asking the server sees `stopping` when its answer comes.
         if (t.kind == .remote and (was == .starting or was == .running)) t.conn.unlistenRemote(t.bind_host, port);
         t.lock.lockUncancelable(t.io);
-        for (t.channels.items) |ch| ch.shutdownRead();
+        for (t.channels.items) |ch| ch.interrupt();
         t.lock.unlock(t.io);
         t.group.cancel(t.io);
         t.lock.lockUncancelable(t.io);
@@ -260,7 +260,7 @@ pub const Tunnel = struct {
         }
         stream.shutdown(t.io, .send) catch {};
         // Wakes the upward task if it waits on the server's window.
-        ch.shutdownRead();
+        ch.interrupt();
         up.cancel(t.io);
     }
 
